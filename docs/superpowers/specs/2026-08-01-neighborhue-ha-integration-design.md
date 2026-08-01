@@ -75,10 +75,28 @@ Public, unauthenticated, read-only. `200 OK`:
 `rainbow-warm-white`, `warm`, `cool`, `vivid`, `primary`, `mixed`. An unknown id returns 404 with the
 documented body. CORS is open on public GETs.
 
-**UNVERIFIED:** the documented `Cache-Control: public, max-age=<seconds_until_rotation>` and
-`ETag: "<id>-<day_index>"` response headers, and `304` on `If-None-Match`. No live neighbourhood id
-was available, so the 200 body shape and both headers are taken from the brief. The implementation
-must treat both headers as optional and must not assume their presence.
+**Verified live 2026-08-01** against demo neighbourhood `6e2cd395-4d85-4ee5-9eca-f4739b4b68c1`:
+
+- The 200 body matches the documented shape exactly.
+- `ETag: "6e2cd395-4d85-4ee5-9eca-f4739b4b68c1-9709"` — **strong** (no `W/` prefix), literally
+  `"<id>-<day_index>"`, confirming the §2.1 palette gap is real and not hypothetical.
+- `Cache-Control: public, max-age=57995`, matching `seconds_until_rotation` (57995).
+- `If-None-Match` with the current validator returns **304 with an empty body**, carrying both the
+  same `ETag` and a recomputed `Cache-Control`. A non-matching validator returns 200.
+- `?format=hex` → `#FFD700`, `?format=rgb` → `255,215,0`.
+- `seconds_until_rotation` and `next_rotation_at` agree; `rotation_hour: 7` in `America/Chicago`
+  resolves to `12:00:00Z`, i.e. the rotation lands exactly on the minute.
+
+Two observations from that probe carry design weight:
+
+1. **The UUID path segment is case-sensitive.** The same id in uppercase returns **404**. This makes
+   the lowercase normalisation in §8 load-bearing rather than tidy — a user pasting an uppercase UUID
+   would otherwise be told their neighbourhood does not exist.
+2. **`name` is `null` on the demo neighbourhood.** The fallback naming path is a normal experience,
+   not an edge case, so it must be correct rather than merely defensive (§6).
+
+The implementation must still treat `ETag` and `Cache-Control` as optional and tolerate their
+absence — they are correct today but are not part of the guaranteed contract.
 
 ### 2.1 Upstream prerequisite: fold `palette` into the ETag
 
@@ -252,6 +270,12 @@ DeviceInfo(
 name that drives `has_entity_name` friendly names and entity_id generation. A `None` device name is
 skipped entirely during entity_id composition, collapsing the id to `sensor.color` and, for a second
 entry, `sensor.color_2`.
+
+An upstream `name` of `null` is **normal, not exceptional** — the verified demo neighbourhood has one
+(§2). Such a neighbourhood yields `sensor.neighborhue_6e2cd395_color`: unique and correct, but not
+pleasant. The README should therefore present the config-flow `name` override as the ordinary way to
+get a readable id, not as an advanced option, and note that naming the neighbourhood in the web app
+achieves the same thing for every device pointed at it.
 
 All four entities use `_attr_translation_key`; `_attr_name` is forbidden anywhere in the codebase.
 `unique_id` is `f"{neighborhood_id}_{key}"` for `key in {color, next_rotation, last_updated, stale}`
@@ -560,6 +584,12 @@ generators). Lowercase once at extraction. Store **only** the lowercased canonic
 cross-check and the device identifier. Reject with `invalid_id` when zero or more than one distinct
 UUID is found.
 
+Lowercasing is **required for the request to succeed**, not just for stable dedupe: the upstream path
+segment is case-sensitive and an uppercase UUID returns 404 (verified §2). Without normalisation a
+user who pastes an uppercase id is told their neighbourhood does not exist. `test_config_flow.py`
+covers this with an uppercase-input case asserting the entry is created and the stored id is
+lowercase.
+
 **Validation on submit** uses `async_get_clientsession` with the same 10 s timeout.
 
 **Error keys:** `invalid_id`, `cannot_connect`, `neighborhood_not_found`, `unknown`.
@@ -817,9 +847,13 @@ Unmocked requests fail hard: phcc disables sockets and patches DNS resolution, a
 
 - **Assumed, override if wrong:** repo `andyshinn/neighborhue-ha`, codeowner `@andyshinn`, MIT
   license. Confirmed by directory path, not stated by the user.
-- **Blocking verification, not implementation:** no live neighbourhood UUID is available. The 200 body
-  shape, `ETag` and `Cache-Control` headers, and `304` behaviour are taken from the brief and remain
-  **UNVERIFIED**. A real id is needed before the integration can be validated end to end.
+- **Resolved 2026-08-01:** the API contract is verified live against demo neighbourhood
+  `6e2cd395-4d85-4ee5-9eca-f4739b4b68c1` (§2). Body shape, `ETag`, `Cache-Control`, `304` and the
+  `format=` variants all behave as documented. Use this id for manual end-to-end testing; do not bake
+  it into automated tests, which must mock all HTTP.
+- **Still unverifiable without admin access:** that changing `palette` changes the ETag within a
+  colour-day. That is the acceptance check on the §2.1 upstream fix and can only be confirmed after
+  it ships.
 - **Upstream prerequisite (§2.1):** fold `palette` and `custom_colors` into the ETag. Until then, a
   mid-day palette change stays invisible until the next rotation.
 - **Confirm at implementation time:** the `hacs.json` `homeassistant` floor of `2025.12.0`, and that
