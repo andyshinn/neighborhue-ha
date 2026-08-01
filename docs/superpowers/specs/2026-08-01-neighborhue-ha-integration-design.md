@@ -78,9 +78,9 @@ documented body. CORS is open on public GETs.
 **Verified live 2026-08-01** against demo neighbourhood `6e2cd395-4d85-4ee5-9eca-f4739b4b68c1`:
 
 - The 200 body matches the documented shape exactly.
-- `ETag: "6e2cd395-4d85-4ee5-9eca-f4739b4b68c1-9709"` — **strong** (no `W/` prefix), literally
-  `"<id>-<day_index>"`, confirming the §2.1 palette gap is real and not hypothetical.
-- `Cache-Control: public, max-age=57995`, matching `seconds_until_rotation` (57995).
+- `ETag: W/"1956f5adefd99ae4"` — a **weak**, body-derived validator (see §2.1; the original
+  `"<id>-<day_index>"` form was replaced by an upstream deploy on 2026-08-01).
+- `Cache-Control: public, max-age=60, stale-while-revalidate=60`.
 - `If-None-Match` with the current validator returns **304 with an empty body**, carrying both the
   same `ETag` and a recomputed `Cache-Control`. A non-matching validator returns 200.
 - `?format=hex` → `#FFD700`, `?format=rgb` → `255,215,0`.
@@ -98,21 +98,37 @@ Two observations from that probe carry design weight:
 The implementation must still treat `ETag` and `Cache-Control` as optional and tolerate their
 absence — they are correct today but are not part of the guaranteed contract.
 
-### 2.1 Upstream prerequisite: fold `palette` into the ETag
+### 2.1 ETag correctness — RESOLVED upstream 2026-08-01
 
-The documented ETag is `"<neighborhood_id>-<day_index>"`. It does not include `palette`. A
-neighbourhood admin who changes the palette mid-day changes the rendered colour without changing
-`day_index`, so every conditional request returns `304` and the integration serves a colour it knows
-may be wrong until the next rotation.
+The original ETag was `"<neighborhood_id>-<day_index>"`, which did not cover `palette`. An admin
+changing the palette mid-day changed the rendered colour without changing `day_index`, so every
+conditional request returned `304` and a conditional client served a colour it knew might be wrong
+until the next rotation. Conditional requests were kept on the condition that this be fixed upstream.
 
-**Decision:** conditional requests are kept, conditional on the upstream ETag being changed to cover
-every input to the rendered colour — at minimum `palette` and any `custom_colors`. A content hash of
-the response body is the simplest correct choice.
+**It has been.** Verified live:
 
-The integration is built to be safe either way: it never treats `304` as authoritative beyond
-"the validator I hold still matches", and it holds a retained payload independently. Until the
-upstream fix ships, a mid-day palette change remains invisible until the next rotation; the README
-states this as a known limitation.
+- The validator is now `W/"<16 hex>"` — a weak, body-derived hash.
+- The JSON, `?format=hex` and `?format=rgb` representations return **three different ETags** for the
+  same neighbourhood on the same colour-day. An `(id, day_index)`-derived validator cannot do that;
+  this is direct proof the hash covers the response body.
+- An `If-None-Match` carrying the old `"<id>-<day_index>"` form now returns `200`, confirming the
+  validator genuinely changed rather than being shadowed.
+- A `304` echoes the same `ETag` and a recomputed `Cache-Control`.
+
+A palette change altering the ETag within a colour-day therefore follows **by construction** —
+`palette` is in the body, and the validator is a hash of the body. It needs no separate test, which
+is fortunate because confirming it directly would require admin credentials.
+
+Weak validators are correct here: `If-None-Match` uses the weak comparison function, so `W/` is fully
+valid for this purpose. §5 already requires the client to hold the validator as an opaque string with
+any `W/` prefix preserved verbatim, so no change is needed.
+
+The same deploy changed `Cache-Control` from `public, max-age=<seconds_until_rotation>` to
+`public, max-age=60, stale-while-revalidate=60`. This closes the second half of the hole — a shared
+cache can no longer serve a pre-change body for most of a day — and bounds origin load per PoP
+independently of client count. The integration never used `Cache-Control` for scheduling (it
+schedules from `seconds_until_rotation` in the body, §7.1), so nothing in the design depends on the
+old value. One consequence does propagate: see §7.1.
 
 ---
 
@@ -424,6 +440,21 @@ Rearm in that case uses a bounded ladder — 30 s, 60 s, 120 s, 300 s, capped at
 attempts — then falls through to the safety interval, with `Cache-Control: no-cache` on those retries
 so a stale intermediary is forced to revalidate. Never derive a schedule from a
 `next_rotation_at` already in the past.
+
+**This path is routine, not exceptional.** Upstream now serves
+`max-age=60, stale-while-revalidate=60` (§2.1), so a shared cache may legitimately return a body up
+to **120 s old** — and the deterministic 5–25 s offset places the rotation fetch squarely inside that
+window. A first rotation fetch returning yesterday's `day_index` is therefore an expected outcome,
+not a clock-skew anomaly, and the ladder above is what makes the design correct rather than merely
+defensive. Its early steps are sized for exactly this: 30 s → 60 s → 120 s clears the SWR window, so
+the state change lands within ~30–120 s of the true rotation in the worst case and at the 5–25 s
+offset whenever the edge is warm.
+
+The alternative — sending `Cache-Control: no-cache` on the *first* rotation fetch to guarantee a
+5–25 s landing — is deliberately rejected: it makes every client in a neighbourhood bypass the edge
+within the same 20 s window once a day, which is precisely the herd the cache exists to absorb. The
+retry ladder achieves near-identical history alignment without that cost. `no-cache` is used only on
+the retries, where the population is already small.
 
 **Terminology, used consistently throughout the implementation:** `http_ok` = a 200 or 304 was
 actually served. `refresh_ok` = `_async_update_data` returned without raising. Retain-on-failure makes
@@ -854,7 +885,13 @@ Unmocked requests fail hard: phcc disables sockets and patches DNS resolution, a
 - **Still unverifiable without admin access:** that changing `palette` changes the ETag within a
   colour-day. That is the acceptance check on the §2.1 upstream fix and can only be confirmed after
   it ships.
-- **Upstream prerequisite (§2.1):** fold `palette` and `custom_colors` into the ETag. Until then, a
-  mid-day palette change stays invisible until the next rotation.
+- **Closed 2026-08-01:** the §2.1 ETag fix shipped. The validator is now a weak, body-derived hash,
+  so a mid-day palette change is visible to conditional clients by construction. Conditional requests
+  are correct and stay in scope.
+- **Minor upstream nit, not blocking:** `Vary: Origin` is returned on `HEAD` but not on `GET` for the
+  same URL. Since the public GET returns `Access-Control-Allow-Origin: *` unconditionally, this looks
+  benign, but the asymmetry suggests two code paths and is worth a look — a shared cache storing the
+  GET response without `Vary` while the origin varies CORS headers by request origin is the shape of
+  a real cache-poisoning bug.
 - **Confirm at implementation time:** the `hacs.json` `homeassistant` floor of `2025.12.0`, and that
   `OptionsFlowWithReload` is present in that release.
