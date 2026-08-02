@@ -4,21 +4,25 @@ from __future__ import annotations
 
 import pytest
 
-from custom_components.neighborhue.config_flow import extract_uuid
+from custom_components.neighborhue.config_flow import SECTION_ADVANCED, extract_uuid
 from custom_components.neighborhue.const import (
     CONF_BASE_URL,
     CONF_NEIGHBORHOOD_ID,
     CONF_SAFETY_INTERVAL,
+    DEFAULT_SAFETY_INTERVAL_MINUTES,
     DOMAIN,
 )
 from homeassistant.config_entries import SOURCE_USER
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.data_entry_flow import FlowResultType, InvalidData
 
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
-from tests.test_api import PAYLOAD, URL, UUID, make_payload
+from tests.test_api import BASE, PAYLOAD, URL, UUID, make_payload
+
+ALT_BASE = "https://alt.neighborhue.app"
+ALT_URL = f"{ALT_BASE}/v1/neighborhoods/{UUID}"
 
 
 @pytest.mark.parametrize(
@@ -72,6 +76,18 @@ async def test_uppercase_uuid_is_normalised_and_succeeds(
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"][CONF_NEIGHBORHOOD_ID] == UUID
+    # unique_id must be the normalised value too, or the same neighbourhood
+    # pasted in a different case later would not be recognised as a duplicate.
+    assert result["result"].unique_id == UUID
+
+    result2 = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result2 = await hass.config_entries.flow.async_configure(
+        result2["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID}
+    )
+    assert result2["type"] is FlowResultType.ABORT
+    assert result2["reason"] == "already_configured"
 
 
 async def test_null_name_falls_back_to_a_readable_title(
@@ -95,10 +111,13 @@ async def test_name_override_wins(
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
     )
+    # Padded on purpose: a bare "Home Block" cannot tell a missing .strip()
+    # apart from a correct one.
     result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID, "name": "Home Block"}
+        result["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID, "name": "  Home Block  "}
     )
     assert result["title"] == "Home Block"
+    assert result["data"]["name"] == "Home Block"
 
 
 @pytest.mark.parametrize(
@@ -113,6 +132,10 @@ async def test_name_override_wins(
         ({"exc": TimeoutError()}, {CONF_NEIGHBORHOOD_ID: UUID}, "cannot_connect"),
         ({"status": 500, "text": "boom"}, {CONF_NEIGHBORHOOD_ID: UUID}, "cannot_connect"),
         ({"text": "<html>"}, {CONF_NEIGHBORHOOD_ID: UUID}, "unknown"),
+        # No etag is ever sent by the config flow, so a bare 304 (a caching
+        # proxy or CDN being unhelpful, same class of thing api.py already
+        # defends against for 404s) must not reach `result.neighborhood`.
+        ({"status": 304, "text": ""}, {CONF_NEIGHBORHOOD_ID: UUID}, "unknown"),
     ],
 )
 async def test_error_paths_then_recovery(
@@ -138,6 +161,73 @@ async def test_error_paths_then_recovery(
         result["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID}
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+async def test_invalid_base_url_is_rejected(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Spec §8: base_url is normalised by stripping trailing slashes and requiring https."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            CONF_NEIGHBORHOOD_ID: UUID,
+            SECTION_ADVANCED: {CONF_BASE_URL: "http://api.neighborhue.app"},
+        },
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "invalid_base_url"}
+
+    # The form must remain usable after an error.
+    aioclient_mock.get(URL, json=make_payload())
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+async def test_base_url_is_normalised_and_stored(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A padded, slash-terminated base_url must be stored trimmed and bare."""
+    aioclient_mock.get(URL, json=make_payload())
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            CONF_NEIGHBORHOOD_ID: UUID,
+            SECTION_ADVANCED: {CONF_BASE_URL: f"  {BASE}/  "},
+        },
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_BASE_URL] == BASE
+
+
+async def test_base_url_override_is_actually_used(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """The advanced-section value must be the one used, not a hardcoded default.
+
+    Uses a different host than DEFAULT_BASE_URL so a mutation that ignores the
+    section and always fetches DEFAULT_BASE_URL cannot pass by coincidence.
+    """
+    aioclient_mock.get(ALT_URL, json=make_payload())
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            CONF_NEIGHBORHOOD_ID: UUID,
+            SECTION_ADVANCED: {CONF_BASE_URL: f"  {ALT_BASE}/  "},
+        },
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_BASE_URL] == ALT_BASE
 
 
 async def test_duplicate_aborts(
@@ -172,8 +262,10 @@ async def test_reconfigure_updates_name_and_title(
     result = await entry.start_reconfigure_flow(hass)
     assert result["type"] is FlowResultType.FORM
 
+    # Padded on purpose: a bare "Home Block" cannot tell a missing .strip()
+    # apart from a correct one.
     result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID, "name": "Home Block"}
+        result["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID, "name": "  Home Block  "}
     )
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
@@ -224,6 +316,95 @@ async def test_reconfigure_error_then_retry(
     assert result["reason"] == "reconfigure_successful"
 
 
+async def test_reconfigure_null_name_falls_back_to_a_readable_title(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """The reconfigure title chain must fall back the same way async_step_user does.
+
+    All other reconfigure tests either pass a name override or fail before the
+    title is computed, so the null-name fallback — the NORMAL case, since the
+    live demo neighbourhood has name: null — was previously exercised only in
+    async_step_user.
+    """
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=UUID,
+        title="Sunset Hill",
+        data={CONF_NEIGHBORHOOD_ID: UUID},
+    )
+    entry.add_to_hass(hass)
+    aioclient_mock.get(URL, json=make_payload(name=None))
+
+    result = await entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.title == f"Neighborhue {UUID[:8]}"
+
+
+async def test_reconfigure_uppercase_uuid_is_normalised(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Re-submitting the SAME neighbourhood in uppercase must not mismatch,
+    and the stored id must stay the lowercase canonical form."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=UUID, data={CONF_NEIGHBORHOOD_ID: UUID}
+    )
+    entry.add_to_hass(hass)
+    aioclient_mock.get(URL, json=make_payload())
+
+    result = await entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID.upper()}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_NEIGHBORHOOD_ID] == UUID
+    # No override was given, so the title must come from the upstream name
+    # (make_payload()'s default "Sunset Hill"), not the id-derived fallback.
+    assert entry.title == "Sunset Hill"
+
+
+async def test_reconfigure_base_url_is_normalised_and_stored(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Also closes the "CONF_BASE_URL never written into data_updates" gap:
+    the entry starts with no base_url in its data at all."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=UUID, data={CONF_NEIGHBORHOOD_ID: UUID}
+    )
+    entry.add_to_hass(hass)
+    aioclient_mock.get(URL, json=make_payload())
+
+    result = await entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {CONF_NEIGHBORHOOD_ID: UUID, CONF_BASE_URL: f"  {BASE}/  "},
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_BASE_URL] == BASE
+
+
+async def test_reconfigure_invalid_base_url_is_rejected(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=UUID, data={CONF_NEIGHBORHOOD_ID: UUID}
+    )
+    entry.add_to_hass(hass)
+
+    result = await entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {CONF_NEIGHBORHOOD_ID: UUID, CONF_BASE_URL: "http://api.neighborhue.app"},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "invalid_base_url"}
+
+
 async def test_options_flow_updates_the_interval(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
@@ -249,6 +430,37 @@ async def test_options_flow_updates_the_interval(
     assert entry.options[CONF_SAFETY_INTERVAL] == 60
 
 
+async def test_options_flow_default_is_the_configured_default(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """The pre-filled value must be DEFAULT_SAFETY_INTERVAL_MINUTES, not a stray constant."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=UUID, data={CONF_NEIGHBORHOOD_ID: UUID}
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] is FlowResultType.FORM
+    assert result["data_schema"]({}) == {
+        CONF_SAFETY_INTERVAL: DEFAULT_SAFETY_INTERVAL_MINUTES
+    }
+
+
+async def test_options_flow_rejects_below_the_floor(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=UUID, data={CONF_NEIGHBORHOOD_ID: UUID}
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    with pytest.raises(InvalidData):
+        await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_SAFETY_INTERVAL: 5}
+        )
+
+
 async def test_translation_keys_exist_for_every_error_and_abort() -> None:
     """hassfest does not cross-check emitted keys; a miss shows a raw key in the UI."""
     import json
@@ -260,7 +472,13 @@ async def test_translation_keys_exist_for_every_error_and_abort() -> None:
     )
     data = json.loads(path.read_text(encoding="utf-8"))
     errors = data["config"]["error"]
-    for key in ("invalid_id", "cannot_connect", "neighborhood_not_found", "unknown"):
+    for key in (
+        "invalid_id",
+        "invalid_base_url",
+        "cannot_connect",
+        "neighborhood_not_found",
+        "unknown",
+    ):
         assert key in errors
     aborts = data["config"]["abort"]
     # already_in_progress is reachable: async_set_unique_id defaults to

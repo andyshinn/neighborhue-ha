@@ -6,13 +6,22 @@
         "description": "Paste your neighborhood ID or its link.",
         "data": {
           "neighborhood_id": "Neighborhood ID or link",
-          "name": "Name",
-          "base_url": "API base URL"
+          "name": "Name"
         },
         "data_description": {
           "neighborhood_id": "The UUID you received when the neighborhood was created. A full link works too.",
-          "name": "Optional. Overrides the name reported by the service, and names the device.",
-          "base_url": "Only change this if you run your own Neighborhue instance."
+          "name": "Optional. Overrides the name reported by the service, and names the device."
+        },
+        "sections": {
+          "advanced": {
+            "name": "Advanced",
+            "data": {
+              "base_url": "API base URL"
+            },
+            "data_description": {
+              "base_url": "Only change this if you run your own Neighborhue instance. Must be an https address."
+            }
+          }
         }
       },
       "reconfigure": {
@@ -26,6 +35,7 @@
     },
     "error": {
       "invalid_id": "That does not look like a neighborhood ID. Paste the UUID or the full link.",
+      "invalid_base_url": "The API base URL must be an https address.",
       "cannot_connect": "Could not reach the Neighborhue service. Check your connection and try again.",
       "neighborhood_not_found": "No neighborhood exists with that ID.",
       "unknown": "The service returned something unexpected. Please try again."

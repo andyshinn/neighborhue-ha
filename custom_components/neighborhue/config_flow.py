@@ -14,6 +14,7 @@ from homeassistant.config_entries import (
     OptionsFlowWithReload,
 )
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import section
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import (
@@ -36,6 +37,17 @@ UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
 
+# Schema key for the collapsed "advanced" section on the user step.
+#
+# self.show_advanced_options CANNOT be used to gate this field in this HA
+# version: it is decorated @deprecated_function(breaks_in_ha_version="2027.6")
+# and its body is literally `return True` ("During the deprecation period
+# return True to not break existing flows"). Gating on it shows base_url to
+# every user, logs a deprecation warning on every flow, and breaks outright in
+# 2027.6. A collapsed data_entry_flow.section is the mechanism the deprecation
+# message itself names as the replacement.
+SECTION_ADVANCED = "advanced"
+
 
 def extract_uuid(value: str) -> str | None:
     """Pull a canonical UUID out of a bare id or a pasted URL.
@@ -51,6 +63,19 @@ def extract_uuid(value: str) -> str | None:
     return matches.pop()
 
 
+def _normalize_base_url(value: str | None) -> str | None:
+    """Strip whitespace and a trailing slash; require https.
+
+    Returns None when the result is empty or not https, so callers can map
+    that to the invalid_base_url error instead of silently sending a plaintext
+    (or scheme-less) request.
+    """
+    candidate = (value or "").strip().rstrip("/")
+    if not candidate.lower().startswith("https://"):
+        return None
+    return candidate
+
+
 class NeighborhueConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle the Neighborhue config flow."""
 
@@ -64,11 +89,15 @@ class NeighborhueConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             neighborhood_id = extract_uuid(user_input.get(CONF_NEIGHBORHOOD_ID, ""))
+            advanced = user_input.get(SECTION_ADVANCED) or {}
+            base_url = _normalize_base_url(
+                advanced.get(CONF_BASE_URL) or DEFAULT_BASE_URL
+            )
             if neighborhood_id is None:
                 errors["base"] = "invalid_id"
+            elif base_url is None:
+                errors["base"] = "invalid_base_url"
             else:
-                base_url = (user_input.get(CONF_BASE_URL) or DEFAULT_BASE_URL).strip()
-                base_url = base_url.rstrip("/")
                 override = (user_input.get("name") or "").strip()
 
                 await self.async_set_unique_id(neighborhood_id)
@@ -87,10 +116,16 @@ class NeighborhueConfigFlow(ConfigFlow, domain=DOMAIN):
                         },
                     )
 
-        schema: dict[Any, Any] = {vol.Required(CONF_NEIGHBORHOOD_ID): str}
-        schema[vol.Optional("name")] = str
-        if self.show_advanced_options:
-            schema[vol.Optional(CONF_BASE_URL, default=DEFAULT_BASE_URL)] = str
+        schema: dict[Any, Any] = {
+            vol.Required(CONF_NEIGHBORHOOD_ID): str,
+            vol.Optional("name"): str,
+            vol.Optional(SECTION_ADVANCED, default={}): section(
+                vol.Schema(
+                    {vol.Optional(CONF_BASE_URL, default=DEFAULT_BASE_URL): str}
+                ),
+                {"collapsed": True},
+            ),
+        }
 
         return self.async_show_form(
             step_id="user", data_schema=vol.Schema(schema), errors=errors
@@ -105,17 +140,20 @@ class NeighborhueConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             neighborhood_id = extract_uuid(user_input.get(CONF_NEIGHBORHOOD_ID, ""))
+            # Same normalisation as async_step_user, applied before touching
+            # the unique_id, or a pasted trailing space / http:// reaches the
+            # client.
+            base_url = _normalize_base_url(
+                user_input.get(CONF_BASE_URL) or DEFAULT_BASE_URL
+            )
             if neighborhood_id is None:
                 errors["base"] = "invalid_id"
+            elif base_url is None:
+                errors["base"] = "invalid_base_url"
             else:
                 await self.async_set_unique_id(neighborhood_id)
                 self._abort_if_unique_id_mismatch()
 
-                # .strip() as well as .rstrip("/") — same normalisation as
-                # async_step_user, or a pasted trailing space reaches the client.
-                base_url = (
-                    user_input.get(CONF_BASE_URL) or DEFAULT_BASE_URL
-                ).strip().rstrip("/")
                 override = (user_input.get("name") or "").strip()
                 name, error = await self._async_validate(neighborhood_id, base_url)
                 if error:
