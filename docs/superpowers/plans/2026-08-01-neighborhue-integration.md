@@ -23,8 +23,9 @@ Every task's requirements implicitly include this section.
 - **No `_attr_icon` anywhere.** Icons live in `icons.json` so hassfest's icons plugin validates them.
 - **Translation values may not contain URLs, HTML, or leading/trailing whitespace**, and every `data_description` key must also exist under `data` for the same step. hassfest rejects all of these.
 - **No module-level or `hass.data[DOMAIN]` state.** The coordinator lives in `entry.runtime_data`. Everything mutable is per-entry.
-- **No timers outside the coordinator's own `update_interval`**, with exactly one exception: the stale binary sensor's display timer (Task 9), which never fetches and is registered via `self.async_on_remove`. phcc's autouse `verify_cleanup` fails any test with a lingering timer, and its escape hatch only applies to paths under `tests/components/`.
+- **No timers outside the coordinator's own `update_interval`**, with exactly one exception: the stale binary sensor's display timer (Task 8), which never fetches and is registered via `self.async_on_remove`. phcc's autouse `verify_cleanup` fails any test with a lingering timer, and its escape hatch only applies to paths under `tests/components/`.
 - **All HTTP is mocked in tests.** phcc disables sockets and patches DNS; an unmocked request is a hard failure. Never call the live API from a test.
+- **No absolute dates in test payloads above `api.py`.** `tests/test_api.py::PAYLOAD` is a frozen literal reserved for the pure parsing tests in that file. Every other test builds its payload with `tests/test_api.py::make_payload(...)`, which derives `rotated_at` / `next_rotation_at` from the current (possibly frozen) clock. The coordinator branches on `utcnow() >= retained.next_rotation_at` and on the persisted fetch age; a hard-coded date that has drifted into the past sends the test down the wrong branch and still passes, for the wrong reason.
 - **`custom_components/__init__.py` must exist** (empty file) or the integration cannot be imported in tests.
 - **Commit after every task.** Conventional commit prefixes (`feat:`, `test:`, `chore:`, `docs:`).
 
@@ -169,7 +170,8 @@ BACKOFF_GIVE_UP_AFTER: Final = timedelta(hours=2)
 NOT_FOUND_THRESHOLD: Final = 3
 NOT_FOUND_MIN_SPAN: Final = timedelta(hours=1)
 
-# Persisted payloads older than this are discarded on load.
+# Payloads fetched longer ago than this are discarded on load. The gate is on
+# the persisted fetch time, not on the payload's rotated_at.
 MAX_RESTORE_AGE: Final = timedelta(days=7)
 
 # binary_sensor.stale only reports a problem once the held colour is this far
@@ -180,10 +182,11 @@ STORAGE_VERSION: Final = 1
 
 EVENT_NEIGHBORHUE: Final = "neighborhue_event"
 EVENT_TYPE_COLOR_CHANGED: Final = "color_changed"
-
-ISSUE_STALE_COLOR: Final = "stale_color"
-STALE_ISSUE_AFTER: Final = timedelta(hours=48)
 ```
+
+No repairs-issue constants here. Nothing in this plan creates a repairs issue, and
+a constant with no consumer makes eleven implementers each assume someone else
+built the feature.
 
 - [ ] **Step 4: Create the test harness**
 
@@ -198,6 +201,12 @@ from __future__ import annotations
 from collections.abc import Generator
 
 import pytest
+
+# Bind sys.modules["custom_components"] to THIS repo before HA's
+# loader._async_mount_config_dir binds it to phcc's testing_config copy.
+# Without this a test module that never imports custom_components.* at module
+# scope sees an empty custom-integration set.
+import custom_components  # noqa: F401
 
 # pytest-homeassistant-custom-component registers itself via its pytest11 entry
 # point. Do NOT add a pytest_plugins line.
@@ -221,6 +230,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 
 REPO = Path(__file__).parent.parent
 INTEGRATION = REPO / "custom_components" / "neighborhue"
@@ -240,7 +250,8 @@ def test_manifest_keys_are_sorted() -> None:
 def test_manifest_required_keys() -> None:
     manifest = _load(INTEGRATION / "manifest.json")
     assert manifest["domain"] == "neighborhue"
-    assert manifest["version"] == "0.1.0"
+    # Shape, not value — Task 11's release automation bumps this.
+    assert re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
     assert manifest["integration_type"] == "service"
     assert manifest["iot_class"] == "cloud_polling"
     # No third-party runtime dependencies, ever.
@@ -303,6 +314,8 @@ git commit -m "chore: scaffold repo, manifest, and test harness"
   - `NeighborhueError`, `NeighborhueConnectionError`, `NeighborhueInvalidResponse`, `NeighborhoodNotFound`, `NeighborhueRateLimited(retry_after: float | None)`
   - `NeighborhueClient(session, base_url, user_agent)` with
     `async_get_neighborhood(neighborhood_id: str, *, etag: str | None = None, no_cache: bool = False) -> Fetched | NotModified`
+  - Test fixtures every later task imports: `tests/test_api.py::UUID`, `BASE`, `URL`, the frozen literal `PAYLOAD`, and the clock-relative factory
+    `make_payload(seconds_until_rotation: int = 51230, day_index: int = 9692, **overrides) -> dict`
 
 Read spec §5 in full before writing this. Every requirement there is load-bearing.
 
@@ -314,6 +327,7 @@ Read spec §5 in full before writing this. Every requirement there is load-beari
 
 from __future__ import annotations
 
+from datetime import timedelta
 import json
 from typing import Any
 
@@ -331,6 +345,7 @@ from custom_components.neighborhue.api import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.util import dt as dt_util
 
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
@@ -355,6 +370,37 @@ PAYLOAD: dict[str, Any] = {
     "palette": "rainbow",
     "day_index": 9692,
 }
+
+
+def make_payload(
+    seconds_until_rotation: int = 51230, day_index: int = 9692, **overrides
+) -> dict:
+    """A payload whose rotation is N seconds from the CURRENT (possibly frozen) clock.
+
+    PAYLOAD above is a frozen literal on purpose: the pure parsing tests in this
+    file want a fixed fixture and do not care about the clock. Everything above
+    api.py DOES care — the coordinator branches on
+    `utcnow() >= retained.next_rotation_at` and on the persisted fetch age — so
+    every HA-level test must use this factory instead, or it silently runs
+    through the wrong branch and rots a little more every day.
+
+    `**overrides` stays last so a test can still force an absurd
+    next_rotation_at or a different colour.
+    """
+    # Truncate microseconds: HA renders a TIMESTAMP sensor with
+    # isoformat(timespec="seconds"), so a sub-second component would make every
+    # timestamp-state assertion downstream fail on precision alone.
+    rotation = (
+        dt_util.utcnow() + timedelta(seconds=seconds_until_rotation)
+    ).replace(microsecond=0)
+    return {
+        **PAYLOAD,
+        "seconds_until_rotation": seconds_until_rotation,
+        "day_index": day_index,
+        "rotated_at": (rotation - timedelta(days=1)).isoformat(),
+        "next_rotation_at": rotation.isoformat(),
+        **overrides,
+    }
 
 
 def make_client(hass: HomeAssistant) -> NeighborhueClient:
@@ -520,11 +566,13 @@ async def test_timeout_is_wrapped(
         lambda p: p["color"].update(hsl=None),
         lambda p: p.update(day_index="tomorrow"),
         lambda p: p.update(next_rotation_at="not-a-date"),
+        lambda p: p.update(rotated_at="2026-07-15T12:00:00"),
         lambda p: p.pop("seconds_until_rotation"),
     ],
     ids=[
         "no-color", "null-color", "bad-hex", "short-rgb", "non-int-rgb",
-        "null-hsl", "non-int-day-index", "bad-datetime", "no-seconds",
+        "null-hsl", "non-int-day-index", "bad-datetime", "naive-datetime",
+        "no-seconds",
     ],
 )
 async def test_malformed_payloads_are_rejected(
@@ -558,8 +606,13 @@ async def test_id_mismatch_is_rejected(
 async def test_oversized_body_is_rejected(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    aioclient_mock.get(URL, text="x" * (64 * 1024 + 10))
-    with pytest.raises(NeighborhueInvalidResponse):
+    """Valid JSON, so only the size cap can reject it.
+
+    An unparseable blob would hit the "not JSON" branch and the test would pass
+    with the cap deleted.
+    """
+    aioclient_mock.get(URL, json={**PAYLOAD, "pad": "x" * (64 * 1024)})
+    with pytest.raises(NeighborhueInvalidResponse, match="exceeds"):
         await make_client(hass).async_get_neighborhood(UUID)
 
 
@@ -654,6 +707,10 @@ def _require_datetime(value: Any, field: str) -> datetime:
     parsed = dt_util.parse_datetime(value)
     if parsed is None:
         raise NeighborhueInvalidResponse(f"{field} is not a datetime: {value!r}")
+    if parsed.tzinfo is None:
+        # dt_util.as_utc assumes DEFAULT_TIME_ZONE for a naive value, which would
+        # silently shift the rotation by up to 14 hours on a real install.
+        raise NeighborhueInvalidResponse(f"{field} has no timezone: {value!r}")
     return dt_util.as_utc(parsed)
 
 
@@ -811,51 +868,65 @@ class NeighborhueClient:
         if no_cache:
             headers["Cache-Control"] = "no-cache"
 
+        # The whole response lifecycle lives inside the try AND inside the
+        # `async with`. REQUEST_TIMEOUT covers the body read too, and a server
+        # that sends headers then stalls raises a bare TimeoutError /
+        # ClientPayloadError during the read; outside the try that escapes as a
+        # non-NeighborhueError and blanks every entity. The context manager also
+        # releases the connection on the 304/429/404/non-200/oversized paths,
+        # which otherwise leak until ClientResponse.__del__.
         try:
-            response = await self._session.get(
+            async with self._session.get(
                 url, headers=headers, timeout=REQUEST_TIMEOUT, allow_redirects=True
-            )
+            ) as response:
+                expected_host = URL(self._base_url).host
+                if response.url.host != expected_host:
+                    raise NeighborhueConnectionError(
+                        f"redirected off-host: {response.url.host} != {expected_host}"
+                    )
+
+                if response.status == 304:
+                    return NotModified(etag=response.headers.get("ETag", etag))
+
+                if response.status in (429, 503):
+                    raise NeighborhueRateLimited(
+                        f"rate limited ({response.status})",
+                        retry_after=_parse_retry_after(
+                            response.headers.get("Retry-After")
+                        ),
+                    )
+
+                if response.status == 404:
+                    if await _is_confirmed_not_found(response):
+                        raise NeighborhoodNotFound(
+                            f"neighborhood {neighborhood_id} not found"
+                        )
+                    raise NeighborhueConnectionError("unconfirmed 404 (proxy or CDN)")
+
+                if response.status != 200:
+                    raise NeighborhueConnectionError(
+                        f"unexpected status {response.status}"
+                    )
+
+                raw = await _read_capped(response)
+                if len(raw) > MAX_BODY_BYTES:
+                    raise NeighborhueInvalidResponse("response body exceeds 64 KiB")
+
+                try:
+                    data = json.loads(raw)
+                except (ValueError, UnicodeDecodeError) as err:
+                    raise NeighborhueInvalidResponse(
+                        "response body is not JSON"
+                    ) from err
+
+                return Fetched(
+                    neighborhood=Neighborhood.from_json(data, neighborhood_id),
+                    etag=response.headers.get("ETag"),
+                )
         except TimeoutError as err:
             raise NeighborhueConnectionError(f"timeout fetching {url}") from err
         except aiohttp.ClientError as err:
             raise NeighborhueConnectionError(f"transport error fetching {url}") from err
-
-        expected_host = URL(self._base_url).host
-        if response.url.host != expected_host:
-            raise NeighborhueConnectionError(
-                f"redirected off-host: {response.url.host} != {expected_host}"
-            )
-
-        if response.status == 304:
-            return NotModified(etag=response.headers.get("ETag", etag))
-
-        if response.status in (429, 503):
-            raise NeighborhueRateLimited(
-                f"rate limited ({response.status})",
-                retry_after=_parse_retry_after(response.headers.get("Retry-After")),
-            )
-
-        if response.status == 404:
-            if await _is_confirmed_not_found(response):
-                raise NeighborhoodNotFound(f"neighborhood {neighborhood_id} not found")
-            raise NeighborhueConnectionError("unconfirmed 404 (proxy or CDN)")
-
-        if response.status != 200:
-            raise NeighborhueConnectionError(f"unexpected status {response.status}")
-
-        raw = await response.content.read(MAX_BODY_BYTES + 1)
-        if len(raw) > MAX_BODY_BYTES:
-            raise NeighborhueInvalidResponse("response body exceeds 64 KiB")
-
-        try:
-            data = json.loads(raw)
-        except (ValueError, UnicodeDecodeError) as err:
-            raise NeighborhueInvalidResponse("response body is not JSON") from err
-
-        return Fetched(
-            neighborhood=Neighborhood.from_json(data, neighborhood_id),
-            etag=response.headers.get("ETag"),
-        )
 
 
 def _parse_retry_after(value: str | None) -> float | None:
@@ -867,22 +938,57 @@ def _parse_retry_after(value: str | None) -> float | None:
         return None
 
 
+async def _read_capped(response: aiohttp.ClientResponse) -> bytes:
+    """Read at most MAX_BODY_BYTES + 1 bytes, across chunk boundaries.
+
+    StreamReader.read(n) returns whatever is buffered right now, up to n — NOT n
+    bytes or EOF. A single read() on a chunked/multi-segment response returns
+    only the first segment, and json.loads then fails with a spurious
+    "not JSON". The mocked stream in tests is always single-chunk, so no test
+    can catch this: do not "simplify" the loop away.
+
+    Bind `response.content` to a local FIRST. Under
+    pytest-homeassistant-custom-component `.content` is a *property* that builds a
+    brand-new StreamReader pre-fed with the whole body on every access, so
+    re-reading it inside the loop never reaches EOF — it concatenates the body to
+    itself until the cap trips, turning every 200 into "exceeds 64 KiB" and every
+    confirmed 404 into an unconfirmed one. Against real aiohttp `.content` is a
+    plain attribute, so binding once is correct there too.
+    """
+    stream = response.content
+    chunks: list[bytes] = []
+    remaining = MAX_BODY_BYTES + 1
+    while remaining > 0:
+        chunk = await stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
 async def _is_confirmed_not_found(response: aiohttp.ClientResponse) -> bool:
-    """True only when the 404 body is JSON with error == neighborhood_not_found."""
+    """True only when the 404 body is JSON with error == neighborhood_not_found.
+
+    TimeoutError and ClientError are deliberately NOT caught here: the caller
+    wraps this call and turns them into NeighborhueConnectionError.
+    """
     try:
-        raw = await response.content.read(MAX_BODY_BYTES + 1)
+        raw = await _read_capped(response)
         data = json.loads(raw)
-    except (ValueError, UnicodeDecodeError, aiohttp.ClientError):
+    except (ValueError, UnicodeDecodeError):
         return False
     return isinstance(data, dict) and data.get("error") == "neighborhood_not_found"
 ```
+
+Note: `NeighborhueRateLimited`, `NeighborhoodNotFound` and `NeighborhueInvalidResponse` are not `aiohttp.ClientError`/`TimeoutError` subclasses, so raising them inside the `try` propagates them untouched through the two `except` clauses.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
 Run: `python -m pytest tests/test_api.py -v`
 Expected: all PASS. Common first failures:
 - `test_sends_if_none_match_only_when_given` — `aioclient_mock.mock_calls` entries are `(method, url, data, headers)`; index `[3]` is the headers dict.
-- Oversized-body test — `read(n)` returns at most `n` bytes, so read `MAX_BODY_BYTES + 1` and compare with `>`.
+- Oversized-body test — `_read_capped` accumulates up to `MAX_BODY_BYTES + 1` bytes, and the cap check compares with `>`. The body is valid JSON, so only the cap can reject it.
 
 - [ ] **Step 5: Commit**
 
@@ -901,7 +1007,8 @@ git commit -m "feat: add Neighborhue API client and data model"
 
 **Interfaces:**
 - Consumes: everything `api.py` produces; `const.NOT_FOUND_THRESHOLD`, `NOT_FOUND_MIN_SPAN`, `LOGGER`, `DOMAIN`.
-- Produces: `NeighborhueCoordinator(hass, entry, client, neighborhood_id, safety_interval)` — a `DataUpdateCoordinator[Neighborhood]` with public attributes `neighborhood_id: str`, `last_http_ok: datetime | None`, `consecutive_failures: int`, `first_failure_at: datetime | None`, `last_error: str | None`, `serving_retained: bool`, `retained_source: str | None`, and method `_async_update_data() -> Neighborhood`.
+- Produces: `NeighborhueCoordinator(hass, entry, client, neighborhood_id, safety_interval)` — a `DataUpdateCoordinator[Neighborhood]` with public attributes `neighborhood_id: str`, `last_http_ok: datetime | None`, `consecutive_failures: int`, `first_failure_at: datetime | None`, `last_error: str | None`, `serving_retained: bool`, `retained_source: str | None`, property `retained -> Neighborhood | None`, and method `_async_update_data() -> Neighborhood`.
+- Also produces, for later tasks to import: `tests/test_coordinator.py::SAFETY` (`timedelta(hours=6)`) and `build(hass) -> NeighborhueCoordinator`.
 
 This task uses a fixed `update_interval` (the safety interval). Task 4 replaces that with rotation-anchored scheduling. Read spec §7.2 and §7.3 first — the failure table there is normative.
 
@@ -935,7 +1042,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
-from tests.test_api import BASE, PAYLOAD, URL, UUID
+from tests.test_api import BASE, URL, UUID, make_payload
 
 SAFETY = timedelta(hours=6)
 
@@ -950,7 +1057,7 @@ def build(hass: HomeAssistant) -> NeighborhueCoordinator:
 async def test_first_success_populates_data(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    aioclient_mock.get(URL, json=PAYLOAD, headers={"ETag": 'W/"a"'})
+    aioclient_mock.get(URL, json=make_payload(), headers={"ETag": 'W/"a"'})
     coordinator = build(hass)
     await coordinator.async_refresh()
 
@@ -990,7 +1097,7 @@ async def test_every_failure_mode_retains(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, failure: dict[str, Any]
 ) -> None:
     """The retain path must be total — one good fetch then anything at all."""
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
     coordinator = build(hass)
     await coordinator.async_refresh()
     assert coordinator.data.hex == "#E4572E"
@@ -1010,7 +1117,7 @@ async def test_last_http_ok_does_not_advance_on_failure(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
     """`last_updated` must reflect http_ok, never the retained-return path."""
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
     coordinator = build(hass)
     await coordinator.async_refresh()
     stamp = coordinator.last_http_ok
@@ -1027,7 +1134,7 @@ async def test_last_http_ok_does_not_advance_on_failure(
 async def test_304_keeps_data_and_advances_http_ok(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    aioclient_mock.get(URL, json=PAYLOAD, headers={"ETag": 'W/"a"'})
+    aioclient_mock.get(URL, json=make_payload(), headers={"ETag": 'W/"a"'})
     coordinator = build(hass)
     await coordinator.async_refresh()
     first = coordinator.last_http_ok
@@ -1056,7 +1163,7 @@ async def test_304_without_retained_payload_is_a_failure(
 async def test_if_none_match_only_sent_with_retained_payload(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    aioclient_mock.get(URL, json=PAYLOAD, headers={"ETag": 'W/"a"'})
+    aioclient_mock.get(URL, json=make_payload(), headers={"ETag": 'W/"a"'})
     coordinator = build(hass)
 
     await coordinator.async_refresh()
@@ -1070,7 +1177,7 @@ async def test_transient_404_retains_and_does_not_blank_entities(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
     """A 45-second upstream route flap must not take the colour away."""
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
     coordinator = build(hass)
     await coordinator.async_refresh()
 
@@ -1086,13 +1193,17 @@ async def test_transient_404_retains_and_does_not_blank_entities(
 async def test_404_becomes_definitive_past_threshold_and_span(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
 ) -> None:
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
     coordinator = build(hass)
     await coordinator.async_refresh()
 
     aioclient_mock.clear_requests()
     aioclient_mock.get(URL, status=404, json={"error": "neighborhood_not_found"})
 
+    # Three refreshes so NOT_FOUND_THRESHOLD is genuinely reached: with only two
+    # the assertion below would hold because of the count gate and the span half
+    # of the rule would never be exercised.
+    await coordinator.async_refresh()
     await coordinator.async_refresh()
     await coordinator.async_refresh()
     assert coordinator.last_update_success is True  # count reached but span has not
@@ -1104,10 +1215,35 @@ async def test_404_becomes_definitive_past_threshold_and_span(
     assert isinstance(coordinator.last_exception, UpdateFailed)
 
 
+async def test_404_spanning_an_hour_is_not_definitive_on_its_own(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    """The count half of the AND must be discriminating too.
+
+    Without this, deleting `count >= NOT_FOUND_THRESHOLD` leaves every other 404
+    test green, and a single transient 404 arriving an hour after an unrelated
+    earlier one would blank the entities.
+    """
+    aioclient_mock.get(URL, json=make_payload())
+    coordinator = build(hass)
+    await coordinator.async_refresh()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=404, json={"error": "neighborhood_not_found"})
+
+    await coordinator.async_refresh()
+    freezer.tick(timedelta(hours=1, minutes=1))
+    await coordinator.async_refresh()
+
+    # Span crossed, but only two confirmed 404s — below the threshold.
+    assert coordinator.last_update_success is True
+    assert coordinator.data.hex == "#E4572E"
+
+
 async def test_success_resets_the_404_counter(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
 ) -> None:
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
     coordinator = build(hass)
     await coordinator.async_refresh()
 
@@ -1117,7 +1253,7 @@ async def test_success_resets_the_404_counter(
     await coordinator.async_refresh()
 
     aioclient_mock.clear_requests()
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
     await coordinator.async_refresh()
 
     aioclient_mock.clear_requests()
@@ -1135,7 +1271,7 @@ async def test_first_failure_logs_warning_then_debug(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Retention must not look like health in the log."""
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
     coordinator = build(hass)
     await coordinator.async_refresh()
 
@@ -1379,13 +1515,14 @@ from homeassistant.core import HomeAssistant
 
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
-from tests.test_api import PAYLOAD, URL, UUID
+from tests.test_api import PAYLOAD, URL, UUID, make_payload
 from tests.test_coordinator import SAFETY, build
 
-
-def payload_with(seconds: int, day_index: int = 9692, **extra) -> dict:
-    """A payload whose rotation is `seconds` away."""
-    return {**PAYLOAD, "seconds_until_rotation": seconds, "day_index": day_index, **extra}
+# Use tests.test_api.make_payload, never the raw PAYLOAD: make_payload keeps
+# next_rotation_at / rotated_at correlated with seconds_until_rotation against
+# the (possibly frozen) clock. A fixed absolute next_rotation_at in the past
+# makes _is_stale_colour_day fire on every same-day refresh and silently drags
+# these tests through the rotation-retry branch.
 
 
 async def test_offset_is_deterministic_and_in_range(hass: HomeAssistant) -> None:
@@ -1399,7 +1536,7 @@ async def test_offset_is_deterministic_and_in_range(hass: HomeAssistant) -> None
 async def test_far_rotation_clamps_to_the_safety_interval(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    aioclient_mock.get(URL, json=payload_with(20 * 3600))
+    aioclient_mock.get(URL, json=make_payload(20 * 3600))
     coordinator = build(hass)
     await coordinator.async_refresh()
     assert coordinator.update_interval == SAFETY
@@ -1409,7 +1546,7 @@ async def test_near_rotation_lands_on_the_rotation_instant(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
     """The final hop before rotation is the rotation itself, plus the offset."""
-    aioclient_mock.get(URL, json=payload_with(2 * 3600))
+    aioclient_mock.get(URL, json=make_payload(2 * 3600))
     coordinator = build(hass)
     await coordinator.async_refresh()
     assert coordinator.update_interval == timedelta(
@@ -1427,7 +1564,7 @@ async def test_scheduling_uses_seconds_not_next_rotation_at(
     """
     aioclient_mock.get(
         URL,
-        json=payload_with(600, next_rotation_at="2099-01-01T00:00:00.000Z"),
+        json=make_payload(600, next_rotation_at="2099-01-01T00:00:00.000Z"),
     )
     coordinator = build(hass)
     await coordinator.async_refresh()
@@ -1439,7 +1576,7 @@ async def test_scheduling_uses_seconds_not_next_rotation_at(
 async def test_past_rotation_never_produces_a_hot_loop(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    aioclient_mock.get(URL, json=payload_with(-5000))
+    aioclient_mock.get(URL, json=make_payload(-5000))
     coordinator = build(hass)
     await coordinator.async_refresh()
     assert coordinator.update_interval >= MIN_UPDATE_INTERVAL
@@ -1454,7 +1591,7 @@ async def test_stale_cache_at_rotation_uses_the_retry_ladder(
     committed to self.data (that would emit an attribute-only state change),
     and must retry on a short bounded ladder.
     """
-    aioclient_mock.get(URL, json=payload_with(30, day_index=9692))
+    aioclient_mock.get(URL, json=make_payload(30, day_index=9692))
     coordinator = build(hass)
     await coordinator.async_refresh()
     original = coordinator.data
@@ -1462,7 +1599,7 @@ async def test_stale_cache_at_rotation_uses_the_retry_ladder(
     # Move past the rotation; the edge still serves the old colour-day.
     freezer.tick(timedelta(seconds=90))
     aioclient_mock.clear_requests()
-    aioclient_mock.get(URL, json=payload_with(-60, day_index=9692))
+    aioclient_mock.get(URL, json=make_payload(-60, day_index=9692))
     await coordinator.async_refresh()
 
     assert coordinator.data is original  # identity: nothing was committed
@@ -1478,12 +1615,15 @@ async def test_stale_cache_at_rotation_uses_the_retry_ladder(
 async def test_retry_ladder_sends_no_cache(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
 ) -> None:
-    aioclient_mock.get(URL, json=payload_with(30, day_index=9692))
+    aioclient_mock.get(URL, json=make_payload(30, day_index=9692))
     coordinator = build(hass)
     await coordinator.async_refresh()
 
     freezer.tick(timedelta(seconds=90))
-    aioclient_mock.get(URL, json=payload_with(-60, day_index=9692))
+    # clear_requests is mandatory: match_request returns the FIRST registered
+    # match, so without it the new registration is dead code.
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, json=make_payload(-60, day_index=9692))
     await coordinator.async_refresh()
     await coordinator.async_refresh()
 
@@ -1494,19 +1634,24 @@ async def test_retry_ladder_sends_no_cache(
 async def test_new_day_clears_the_retry_state(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
 ) -> None:
-    aioclient_mock.get(URL, json=payload_with(30, day_index=9692))
+    aioclient_mock.get(URL, json=make_payload(30, day_index=9692))
     coordinator = build(hass)
     await coordinator.async_refresh()
 
     freezer.tick(timedelta(seconds=90))
     aioclient_mock.clear_requests()
-    aioclient_mock.get(URL, json=payload_with(-60, day_index=9692))
+    aioclient_mock.get(URL, json=make_payload(-60, day_index=9692))
     await coordinator.async_refresh()
 
     aioclient_mock.clear_requests()
-    aioclient_mock.get(URL, json=payload_with(86400, day_index=9693, **{
-        "color": {**PAYLOAD["color"], "hex": "#00FF00"},
-    }))
+    aioclient_mock.get(
+        URL,
+        json=make_payload(
+            86400,
+            day_index=9693,
+            color={**PAYLOAD["color"], "hex": "#00FF00"},
+        ),
+    )
     await coordinator.async_refresh()
 
     assert coordinator.data.day_index == 9693
@@ -1514,10 +1659,31 @@ async def test_new_day_clears_the_retry_state(
     assert coordinator.update_interval == SAFETY
 
 
+async def test_304_after_the_rotation_uses_the_retry_ladder(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    """A stale edge answers our If-None-Match with a 304 at the rotation.
+
+    Rescheduling from the retained (pre-rotation) seconds_until_rotation would
+    defer the next poll by the whole interval again — up to the safety interval
+    — and miss the colour change entirely.
+    """
+    aioclient_mock.get(URL, json=make_payload(2 * 3600), headers={"ETag": 'W/"a"'})
+    coordinator = build(hass)
+    await coordinator.async_refresh()
+
+    freezer.tick(timedelta(seconds=2 * 3600 + coordinator.rotation_offset))
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=304, text="", headers={"ETag": 'W/"a"'})
+    await coordinator.async_refresh()
+
+    assert coordinator.update_interval == timedelta(seconds=30)
+
+
 async def test_backoff_ladder_is_jittered_and_capped(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    aioclient_mock.get(URL, json=payload_with(20 * 3600))
+    aioclient_mock.get(URL, json=make_payload(20 * 3600))
     coordinator = build(hass)
     await coordinator.async_refresh()
 
@@ -1537,7 +1703,7 @@ async def test_backoff_ladder_is_jittered_and_capped(
 async def test_recovery_restores_rotation_scheduling(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    aioclient_mock.get(URL, json=payload_with(20 * 3600))
+    aioclient_mock.get(URL, json=make_payload(20 * 3600))
     coordinator = build(hass)
     await coordinator.async_refresh()
 
@@ -1547,7 +1713,7 @@ async def test_recovery_restores_rotation_scheduling(
     assert coordinator.update_interval < SAFETY
 
     aioclient_mock.clear_requests()
-    aioclient_mock.get(URL, json=payload_with(20 * 3600))
+    aioclient_mock.get(URL, json=make_payload(20 * 3600))
     await coordinator.async_refresh()
     assert coordinator.update_interval == SAFETY
 ```
@@ -1616,9 +1782,32 @@ Replace the tail of `_async_update_data` (from `assert isinstance(result, Fetche
         return fresh
 ```
 
-Also update the `NotModified` branch to reschedule, replacing `return self._retained` with:
+Also update the `NotModified` branch to reschedule. `return self._retained` appears
+**three** times in the file at this point (`NotModified`, `_handle_failure`, and the
+stale-colour-day branch just added), so match the full three-line anchor and leave
+the other two alone. Replace exactly:
 ```python
-            self._schedule_from(self._retained)
+            self._etag = result.etag or self._etag
+            self._note_http_ok()
+            return self._retained
+```
+with:
+```python
+            self._etag = result.etag or self._etag
+            self._note_http_ok()
+            # A 304 at or after the rotation means the edge revalidated its
+            # pre-rotation entry against our ETag. self._retained's
+            # seconds_until_rotation is the count captured BEFORE the rotation
+            # and is never decremented, so rescheduling from it here would defer
+            # the next poll by that whole interval again and miss the change.
+            if (
+                dt_util.utcnow() >= self._retained.next_rotation_at
+                and self._rotation_retries < ROTATION_RETRY_MAX_ATTEMPTS
+            ):
+                self._rotation_retries += 1
+                self._schedule_rotation_retry()
+            else:
+                self._schedule_from(self._retained)
             return self._retained
 ```
 
@@ -1629,6 +1818,11 @@ Add these methods:
         if self._retained is None:
             return False
         if fresh.day_index != self._retained.day_index:
+            return False
+        if fresh.hex != self._retained.hex:
+            # Same colour-day, different colour: a mid-day palette change, not a
+            # cache echo. Task 9 must be allowed to announce it — a cache echo
+            # is byte-identical by definition.
             return False
         if self._rotation_retries >= ROTATION_RETRY_MAX_ATTEMPTS:
             return False
@@ -1700,12 +1894,14 @@ git commit -m "feat: anchor coordinator refresh on the rotation with jittered ba
 
 **Interfaces:**
 - Consumes: Task 4's coordinator; `const.STORAGE_VERSION`, `MAX_RESTORE_AGE`.
-- Produces: `NeighborhueCoordinator(hass, entry, client, neighborhood_id, safety_interval)` now constructs its own per-entry `Store`; new members `last_event_hex: str | None`, `last_event_day_index: int | None`, `async_remove_store() -> None`, and an overridden `async_shutdown()`.
+- Produces: `NeighborhueCoordinator(hass, entry, client, neighborhood_id, safety_interval)` now constructs its own per-entry `Store` keyed `f"{DOMAIN}.{entry.entry_id}"`; new members `last_event_hex: str | None`, `last_event_day_index: int | None`, `async def _persist() -> None`, `async def async_remove_store() -> None`, and an `_async_setup` hook. There is **no** `async_shutdown` override.
 
-Read spec §7.4. Two rules dominate:
+Read spec §7.4. Four rules dominate:
 
 1. **`_async_setup` must never raise.** Any exception escaping it — including `UpdateFailed` and every `aiohttp` error — is swallowed by core's `__wrap_async_setup`, which then *skips the fetch entirely* and converts the entry straight to `ConfigEntryNotReady`/`SETUP_RETRY`. That is precisely the failure this persistence exists to prevent.
 2. **The Store key is per entry.** A single shared key lets two neighbourhoods overwrite each other, and on a cold start both restore the same payload — one neighbourhood's lights come up in the other's colour with no error anywhere.
+3. **The write is immediate (`await store.async_save(...)`) and gated on a change signature.** The gate is what keeps this to ~1–2 writes a day on an SD card; the immediacy is what removes the need for any flush machinery. Do **not** add an `async_shutdown` override and do **not** use `async_delay_save` — `Store.async_remove` already cancels pending writes and `async_delay_save` self-registers a final-write flush, so neither is needed. `_persist` is therefore an `async def` and every call site awaits it.
+4. **`_async_setup` only runs from `async_config_entry_first_refresh`.** Core calls it via `__wrap_async_setup`, which is reached only from `_async_config_entry_first_refresh` — a plain `async_refresh()` never restores anything. And `_async_config_entry_first_refresh` hard-raises `ConfigEntryError` unless the entry is in `ConfigEntryState.SETUP_IN_PROGRESS`, so a hand-built coordinator over a `MockConfigEntry` must call `entry.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)` first.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1718,17 +1914,21 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
+import pytest
+
 from custom_components.neighborhue.const import DOMAIN, STORAGE_VERSION
 from custom_components.neighborhue.coordinator import NeighborhueCoordinator
 from custom_components.neighborhue.api import NeighborhueClient
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
 
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
-from tests.test_api import BASE, PAYLOAD, URL, UUID
+from tests.test_api import BASE, PAYLOAD, URL, UUID, make_payload
 from tests.test_coordinator import SAFETY
 
 OTHER_UUID = "11111111-2222-4333-8444-555555555555"
@@ -1737,6 +1937,13 @@ OTHER_UUID = "11111111-2222-4333-8444-555555555555"
 def build_with_entry(
     hass: HomeAssistant, entry: MockConfigEntry, uuid: str = UUID
 ) -> NeighborhueCoordinator:
+    """Build a coordinator whose entry is ready for the first refresh.
+
+    async_config_entry_first_refresh raises ConfigEntryError unless the entry is
+    SETUP_IN_PROGRESS, and it is the ONLY path that runs _async_setup (and so
+    _async_restore). A plain async_refresh() restores nothing.
+    """
+    entry.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
     client = NeighborhueClient(async_get_clientsession(hass), BASE, "neighborhue-ha/test")
     return NeighborhueCoordinator(hass, entry, client, uuid, SAFETY)
 
@@ -1775,12 +1982,12 @@ async def test_successful_fetch_persists(
 ) -> None:
     entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="entry1", data={})
     entry.add_to_hass(hass)
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
 
     coordinator = build_with_entry(hass, entry)
     await coordinator.async_config_entry_first_refresh()
-    await coordinator.async_shutdown()
 
+    # The write is immediate; there is nothing to flush.
     stored = hass_storage[f"{DOMAIN}.entry1"]["data"]
     assert stored["neighborhood_id"] == UUID
     assert stored["payload"]["hex"] == "#E4572E"
@@ -1792,7 +1999,7 @@ async def test_cold_start_during_outage_serves_the_stored_payload(
     """The whole point: entities must come up populated, not SETUP_RETRY."""
     entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="entry1", data={})
     entry.add_to_hass(hass)
-    doc = storage_doc(UUID, dt_util.utcnow().isoformat(), PAYLOAD)
+    doc = storage_doc(UUID, dt_util.utcnow().isoformat(), make_payload())
     doc["key"] = f"{DOMAIN}.entry1"
     hass_storage[f"{DOMAIN}.entry1"] = doc
 
@@ -1808,19 +2015,25 @@ async def test_cold_start_during_outage_serves_the_stored_payload(
 async def test_payload_older_than_the_age_gate_is_discarded(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
 ) -> None:
-    """A three-week-old colour must not be served as a confident value."""
+    """A three-week-old fetch must not be served as a confident value."""
     entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="entry1", data={})
     entry.add_to_hass(hass)
     old = (dt_util.utcnow() - timedelta(days=21)).isoformat()
-    doc = storage_doc(UUID, old, PAYLOAD)
+    doc = storage_doc(UUID, old, make_payload())
     doc["key"] = f"{DOMAIN}.entry1"
     hass_storage[f"{DOMAIN}.entry1"] = doc
 
     aioclient_mock.get(URL, status=500, text="boom")
     coordinator = build_with_entry(hass, entry)
-    await coordinator.async_refresh()
+    # first_refresh, not async_refresh: only first_refresh runs _async_setup, and
+    # it raises ConfigEntryNotReady when the refresh fails.
+    with pytest.raises(ConfigEntryNotReady):
+        await coordinator.async_config_entry_first_refresh()
 
     assert coordinator.last_update_success is False
+    # Assert the restore was actively rejected, not merely absent.
+    assert coordinator.retained is None
+    assert coordinator.retained_source is None
 
 
 async def test_payload_for_a_different_neighborhood_is_discarded(
@@ -1829,30 +2042,50 @@ async def test_payload_for_a_different_neighborhood_is_discarded(
     """Guards a hand-edited or half-migrated .storage file."""
     entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="entry1", data={})
     entry.add_to_hass(hass)
-    doc = storage_doc(OTHER_UUID, dt_util.utcnow().isoformat(), PAYLOAD)
+    doc = storage_doc(OTHER_UUID, dt_util.utcnow().isoformat(), make_payload())
     doc["key"] = f"{DOMAIN}.entry1"
     hass_storage[f"{DOMAIN}.entry1"] = doc
 
     aioclient_mock.get(URL, status=500, text="boom")
     coordinator = build_with_entry(hass, entry)
-    await coordinator.async_refresh()
+    with pytest.raises(ConfigEntryNotReady):
+        await coordinator.async_config_entry_first_refresh()
 
     assert coordinator.last_update_success is False
+    assert coordinator.retained is None
+    assert coordinator.retained_source is None
 
 
+@pytest.mark.parametrize(
+    "corrupt_payload",
+    [{"hex": "banana"}, "not-an-object", None],
+    ids=["bad-hex", "payload-not-an-object", "no-payload"],
+)
 async def test_corrupt_storage_degrades_gracefully(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    hass_storage: dict,
+    corrupt_payload: Any,
 ) -> None:
-    """_async_setup must never raise — a raise becomes SETUP_RETRY with no entities."""
+    """_async_setup must never raise — a raise becomes SETUP_RETRY with no entities.
+
+    fetched_at MUST be valid here: _async_restore returns early on an unparseable
+    fetched_at, so without it Neighborhood.from_dict is never reached and the
+    try/except in _async_setup is never exercised.
+    """
     entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="entry1", data={})
     entry.add_to_hass(hass)
     hass_storage[f"{DOMAIN}.entry1"] = {
         "version": STORAGE_VERSION,
         "key": f"{DOMAIN}.entry1",
-        "data": {"neighborhood_id": UUID, "payload": {"hex": "banana"}},
+        "data": {
+            "neighborhood_id": UUID,
+            "fetched_at": dt_util.utcnow().isoformat(),
+            "payload": corrupt_payload,
+        },
     }
 
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
     coordinator = build_with_entry(hass, entry)
     await coordinator.async_config_entry_first_refresh()
 
@@ -1870,22 +2103,19 @@ async def test_two_entries_do_not_share_storage(
     entry_b.add_to_hass(hass)
 
     other_url = f"{BASE}/v1/neighborhoods/{OTHER_UUID}"
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
     aioclient_mock.get(
         other_url,
-        json={
-            **PAYLOAD,
-            "id": OTHER_UUID,
-            "color": {**PAYLOAD["color"], "hex": "#00FF00"},
-        },
+        json=make_payload(
+            id=OTHER_UUID,
+            color={**PAYLOAD["color"], "hex": "#00FF00"},
+        ),
     )
 
     coord_a = build_with_entry(hass, entry_a, UUID)
     coord_b = build_with_entry(hass, entry_b, OTHER_UUID)
     await coord_a.async_config_entry_first_refresh()
     await coord_b.async_config_entry_first_refresh()
-    await coord_a.async_shutdown()
-    await coord_b.async_shutdown()
 
     assert hass_storage[f"{DOMAIN}.a"]["data"]["payload"]["hex"] == "#E4572E"
     assert hass_storage[f"{DOMAIN}.b"]["data"]["payload"]["hex"] == "#00FF00"
@@ -1894,42 +2124,59 @@ async def test_two_entries_do_not_share_storage(
 async def test_remove_store_deletes_the_file(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
 ) -> None:
-    """A pending delayed save must not resurrect the file after removal."""
+    """async_remove_store must delete the stored document."""
     entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="entry1", data={})
     entry.add_to_hass(hass)
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
 
     coordinator = build_with_entry(hass, entry)
     await coordinator.async_config_entry_first_refresh()
-    await coordinator.async_remove_store()
+    assert f"{DOMAIN}.entry1" in hass_storage
 
+    await coordinator.async_remove_store()
     assert f"{DOMAIN}.entry1" not in hass_storage
 
 
-async def test_unchanged_payload_is_not_rewritten(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
+async def test_fetched_at_tracks_contact_not_colour_change(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    hass_storage: dict,
+    freezer,
 ) -> None:
-    """304s and retained no-ops must cost nothing on an SD card."""
+    """`fetched_at` means "when we last reached the service".
+
+    It is deliberately NOT gated on the payload having changed. A change gate
+    would freeze it at the last rotation, so after a restart mid-outage the
+    last_updated sensor would under-report by up to a whole rotation period —
+    in exactly the scenario this persistence exists for.
+
+    Do NOT call async_shutdown() first: it sets _shutdown_requested and every
+    later _async_refresh returns immediately, which would make this vacuous.
+    """
     entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="entry1", data={})
     entry.add_to_hass(hass)
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
 
     coordinator = build_with_entry(hass, entry)
     await coordinator.async_config_entry_first_refresh()
-    await coordinator.async_shutdown()
-    first = hass_storage[f"{DOMAIN}.entry1"]["data"]["fetched_at"]
+    stored = hass_storage[f"{DOMAIN}.entry1"]["data"]
+    first_contact = stored["fetched_at"]
+    colour = stored["payload"]["hex"]
 
-    for _ in range(5):
-        await coordinator.async_refresh()
-    await coordinator.async_shutdown()
+    freezer.tick(timedelta(minutes=5))
+    await coordinator.async_refresh()
 
-    assert hass_storage[f"{DOMAIN}.entry1"]["data"]["fetched_at"] == first
+    stored = hass_storage[f"{DOMAIN}.entry1"]["data"]
+    # Prove the second fetch really happened before asserting on its effect.
+    assert aioclient_mock.call_count == 2
+    assert stored["fetched_at"] > first_contact
+    assert stored["payload"]["hex"] == colour
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
 
 Run: `python -m pytest tests/test_storage.py -v`
-Expected: `AttributeError: 'NeighborhueCoordinator' object has no attribute 'async_remove_store'`.
+Expected: all tests fail — `KeyError: 'neighborhue.entry1'` on `hass_storage` for the persistence tests, and `AttributeError: 'NeighborhueCoordinator' object has no attribute 'async_remove_store'` for `test_remove_store_deletes_the_file`.
 
 - [ ] **Step 3: Add persistence to `coordinator.py`**
 
@@ -1940,8 +2187,6 @@ from typing import Any
 from homeassistant.helpers.storage import Store
 
 from .const import MAX_RESTORE_AGE, STORAGE_VERSION
-
-SAVE_DELAY = 30
 ```
 
 Add to `__init__`:
@@ -1949,7 +2194,6 @@ Add to `__init__`:
         self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}"
         )
-        self._persisted_signature: tuple[int, str, str | None] | None = None
         self.last_event_hex: str | None = None
         self.last_event_day_index: int | None = None
 ```
@@ -1986,65 +2230,69 @@ Add the setup hook and persistence helpers:
         if fetched_at is None:
             return
 
-        neighborhood = Neighborhood.from_dict(stored.get("payload"))
-
-        age = dt_util.utcnow() - neighborhood.rotated_at
+        # Gate on the persisted FETCH time, not on the payload's rotated_at:
+        # rotated_at is an upstream value the caller does not control, and a
+        # rotated_at gate silently discards a payload fetched five minutes ago.
+        fetched_at = dt_util.as_utc(fetched_at)
+        age = dt_util.utcnow() - fetched_at
         if age > MAX_RESTORE_AGE:
-            LOGGER.debug("Stored colour is %s old; discarding", age)
+            LOGGER.debug("Stored colour was fetched %s ago; discarding", age)
             return
+
+        neighborhood = Neighborhood.from_dict(stored.get("payload"))
 
         self._retained = neighborhood
         self.retained_source = "store"
         self.last_http_ok = dt_util.as_utc(fetched_at)
         self.last_event_hex = stored.get("last_event_hex")
         self.last_event_day_index = stored.get("last_event_day_index")
-        self._persisted_signature = self._signature(neighborhood)
 
-    @staticmethod
-    def _signature(neighborhood: Neighborhood) -> tuple[int, str, str | None]:
-        return (neighborhood.day_index, neighborhood.hex, neighborhood.palette)
+    async def _persist(self) -> None:
+        """Write the current payload and the time we last reached the service.
 
-    def _persist(self) -> None:
-        """Queue a delayed save, but only when something actually changed."""
+        Called on every http_ok (200 AND 304), never on the retained-on-failure
+        path. Deliberately NOT gated on the payload having changed: `fetched_at`
+        must mean "when we last actually reached the service", and a change gate
+        would freeze it at the last colour change — so after a restart mid-outage
+        the last_updated sensor would under-report by up to a whole rotation
+        period, in exactly the scenario this persistence exists for.
+
+        The cost is ~4-5 small writes a day (one per successful refresh), which
+        is not worth engineering around. The write is immediate, so there is no
+        pending state to flush and NO async_shutdown override is needed.
+        """
         if self._retained is None:
             return
-        signature = self._signature(self._retained)
-        if signature == self._persisted_signature:
-            return
-        self._persisted_signature = signature
 
-        payload = self._retained.as_dict()
-        stamp = (self.last_http_ok or dt_util.utcnow()).isoformat()
-        self._store.async_delay_save(
-            lambda: {
+        await self._store.async_save(
+            {
                 "neighborhood_id": self.neighborhood_id,
-                "fetched_at": stamp,
+                "fetched_at": (self.last_http_ok or dt_util.utcnow()).isoformat(),
                 "last_event_hex": self.last_event_hex,
                 "last_event_day_index": self.last_event_day_index,
-                "payload": payload,
-            },
-            SAVE_DELAY,
+                "payload": self._retained.as_dict(),
+            }
         )
 
-    async def async_shutdown(self) -> None:
-        """Flush any pending save before teardown."""
-        await super().async_shutdown()
-        await self._store.async_save_delayed_data()
-
     async def async_remove_store(self) -> None:
-        """Delete the persisted payload.
-
-        The pending delayed save is dropped first; otherwise it would fire after
-        async_remove() and recreate the file, and re-adding the same
-        neighbourhood later would restore a pre-deletion colour.
-        """
-        self._store.async_delay_save(lambda: None, 0)
+        """Delete the persisted payload."""
         await self._store.async_remove()
 ```
 
-Call `self._persist()` at the end of the `Fetched` branch in `_async_update_data`, immediately after `self._schedule_from(fresh)`.
+Call `await self._persist()` in **both** success branches of `_async_update_data`, because
+`fetched_at` must record every time we actually reached the service, not only the times the
+colour changed:
 
-Verify `Store.async_save_delayed_data` exists in your target HA version; if it does not, use `await self._store.async_save(self._store._data)` equivalent or call `_persist` then `await self._store.async_save(...)` directly. Prefer the public API.
+- In the `Fetched` branch, at the very end, immediately after `self._schedule_from(fresh)`.
+  Task 9 replaces that exact line with a larger block; keep it awaited there too, and keep it
+  last so it captures `last_event_hex`.
+- In the `NotModified` branch, as the last statement before `return self._retained` (i.e. after
+  the rotation-retry / reschedule block Task 4 added).
+
+Do **not** persist on the retained-on-failure path — that is the whole point of the
+`http_ok` versus `refresh_ok` distinction.
+
+Do **not** override `async_shutdown` and do **not** use `async_delay_save`: `Store.async_remove` already cancels any pending write and `async_delay_save` self-registers a final-write flush, so neither piece of machinery is needed once the save is immediate.
 
 - [ ] **Step 4: Run the full suite**
 
@@ -2097,7 +2345,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
-from tests.test_api import PAYLOAD, URL, UUID
+from tests.test_api import PAYLOAD, URL, UUID, make_payload
 
 
 @pytest.mark.parametrize(
@@ -2123,7 +2371,7 @@ def test_extract_uuid(raw: str, expected: str | None) -> None:
 async def test_user_flow_creates_entry(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
     )
@@ -2142,7 +2390,7 @@ async def test_uppercase_uuid_is_normalised_and_succeeds(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
     """The upstream path segment is case-sensitive; uppercase would 404."""
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
     )
@@ -2157,7 +2405,7 @@ async def test_null_name_falls_back_to_a_readable_title(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
     """The live demo neighbourhood has name: null."""
-    aioclient_mock.get(URL, json={**PAYLOAD, "name": None})
+    aioclient_mock.get(URL, json=make_payload(name=None))
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
     )
@@ -2170,7 +2418,7 @@ async def test_null_name_falls_back_to_a_readable_title(
 async def test_name_override_wins(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
     )
@@ -2212,7 +2460,7 @@ async def test_error_paths_then_recovery(
 
     # The form must remain usable after an error.
     aioclient_mock.clear_requests()
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID}
     )
@@ -2223,7 +2471,7 @@ async def test_duplicate_aborts(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
     MockConfigEntry(domain=DOMAIN, unique_id=UUID, data={}).add_to_hass(hass)
-    aioclient_mock.get(URL, json=PAYLOAD)
+    aioclient_mock.get(URL, json=make_payload())
 
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
@@ -2235,9 +2483,85 @@ async def test_duplicate_aborts(
     assert result["reason"] == "already_configured"
 
 
+async def test_reconfigure_updates_name_and_title(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """The reconfigure step is 40 lines of control flow; drive it, do not assume."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=UUID,
+        title="Sunset Hill",
+        data={CONF_NEIGHBORHOOD_ID: UUID},
+    )
+    entry.add_to_hass(hass)
+    aioclient_mock.get(URL, json=make_payload())
+
+    result = await entry.start_reconfigure_flow(hass)
+    assert result["type"] is FlowResultType.FORM
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID, "name": "Home Block"}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data["name"] == "Home Block"
+    # The entry card must not keep showing the old title while the device renames.
+    assert entry.title == "Home Block"
+
+
+async def test_reconfigure_rejects_a_different_neighborhood(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=UUID, data={CONF_NEIGHBORHOOD_ID: UUID}
+    )
+    entry.add_to_hass(hass)
+
+    result = await entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {CONF_NEIGHBORHOOD_ID: "11111111-2222-4333-8444-555555555555"},
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "unique_id_mismatch"
+
+
+async def test_reconfigure_error_then_retry(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=UUID, data={CONF_NEIGHBORHOOD_ID: UUID}
+    )
+    entry.add_to_hass(hass)
+    aioclient_mock.get(URL, status=500, text="boom")
+
+    result = await entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "cannot_connect"}
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, json=make_payload())
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+
+
 async def test_options_flow_updates_the_interval(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
+    """OptionsFlowWithReload reloads the entry in the background.
+
+    The mock registration and the block_till_done are what stop that reload from
+    firing an unmocked request once Task 7 adds async_setup_entry, which would
+    push the entry to SETUP_RETRY and leave a retry timer for verify_cleanup to
+    trip over. Do not remove them just because the assertions do not read them.
+    """
+    aioclient_mock.get(URL, json=make_payload())
     entry = MockConfigEntry(
         domain=DOMAIN, unique_id=UUID, data={CONF_NEIGHBORHOOD_ID: UUID}
     )
@@ -2247,6 +2571,7 @@ async def test_options_flow_updates_the_interval(
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {CONF_SAFETY_INTERVAL: 60}
     )
+    await hass.async_block_till_done()
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options[CONF_SAFETY_INTERVAL] == 60
 
@@ -2265,7 +2590,14 @@ async def test_translation_keys_exist_for_every_error_and_abort() -> None:
     for key in ("invalid_id", "cannot_connect", "neighborhood_not_found", "unknown"):
         assert key in errors
     aborts = data["config"]["abort"]
-    for key in ("already_configured", "reconfigure_successful", "unique_id_mismatch"):
+    # already_in_progress is reachable: async_set_unique_id defaults to
+    # raise_on_progress=True, and custom integrations get no core fallback string.
+    for key in (
+        "already_configured",
+        "already_in_progress",
+        "reconfigure_successful",
+        "unique_id_mismatch",
+    ):
         assert key in aborts
 ```
 
@@ -2388,17 +2720,25 @@ class NeighborhueConfigFlow(ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id(neighborhood_id)
                 self._abort_if_unique_id_mismatch()
 
-                base_url = (user_input.get(CONF_BASE_URL) or DEFAULT_BASE_URL).rstrip("/")
-                _, error = await self._async_validate(neighborhood_id, base_url)
+                # .strip() as well as .rstrip("/") — same normalisation as
+                # async_step_user, or a pasted trailing space reaches the client.
+                base_url = (
+                    user_input.get(CONF_BASE_URL) or DEFAULT_BASE_URL
+                ).strip().rstrip("/")
+                override = (user_input.get("name") or "").strip()
+                name, error = await self._async_validate(neighborhood_id, base_url)
                 if error:
                     errors["base"] = error
                 else:
                     return self.async_update_reload_and_abort(
                         entry,
+                        # Without title= the entry card keeps the old name while
+                        # the device gets renamed — an inconsistent UI.
+                        title=override or name or f"Neighborhue {neighborhood_id[:8]}",
                         data_updates={
                             CONF_NEIGHBORHOOD_ID: neighborhood_id,
                             CONF_BASE_URL: base_url,
-                            "name": (user_input.get("name") or "").strip() or None,
+                            "name": override or None,
                         },
                     )
 
@@ -2511,6 +2851,7 @@ No URLs, no HTML, no leading/trailing whitespace — hassfest rejects all three.
     },
     "abort": {
       "already_configured": "That neighborhood is already set up.",
+      "already_in_progress": "That neighborhood is already being set up in another window.",
       "reconfigure_successful": "Neighborhood updated.",
       "unique_id_mismatch": "That ID belongs to a different neighborhood. Add it as a new entry instead."
     }
@@ -2540,17 +2881,16 @@ No URLs, no HTML, no leading/trailing whitespace — hassfest rejects all three.
   },
   "device_automation": {
     "trigger_type": {
-      "color_changed": "{entity_name} color changed"
-    }
-  },
-  "issues": {
-    "stale_color": {
-      "title": "Neighborhue color is out of date",
-      "description": "Home Assistant has not been able to reach the Neighborhue service for more than 48 hours, so the color shown is old."
+      "color_changed": "Color changed"
     }
   }
 }
 ```
+
+No `{entity_name}` placeholder in the trigger string: Task 9's `async_get_triggers`
+returns a device-level trigger with no `entity_id`, so the frontend has nothing to
+substitute and would render the raw placeholder. No `issues` section either —
+nothing in this plan creates a repairs issue.
 
 - [ ] **Step 5: Add `config_flow` to the manifest**
 
@@ -2606,10 +2946,16 @@ async def setup_integration(
     aioclient_mock: AiohttpClientMocker,
     payload: dict[str, Any] | None = None,
 ) -> MockConfigEntry:
-    """Register a mocked response and bring one config entry to LOADED."""
-    from tests.test_api import PAYLOAD, URL, UUID
+    """Register a mocked response and bring one config entry to LOADED.
 
-    aioclient_mock.get(URL, json=payload or PAYLOAD)
+    payload=None means make_payload(): a payload whose rotation is relative to
+    the current (possibly frozen) clock. Never default to the frozen literal
+    PAYLOAD here — its absolute next_rotation_at is in the past, which sends
+    every refresh down the coordinator's stale-colour-day branch.
+    """
+    from tests.test_api import URL, UUID, make_payload
+
+    aioclient_mock.get(URL, json=payload if payload is not None else make_payload())
     entry = MockConfigEntry(
         domain=DOMAIN,
         unique_id=UUID,
@@ -2633,16 +2979,17 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from custom_components.neighborhue.const import DOMAIN
+from custom_components.neighborhue.const import DOMAIN, NOT_FOUND_MIN_SPAN
 from homeassistant.const import EVENT_STATE_CHANGED, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.util import dt as dt_util
 
 from pytest_homeassistant_custom_component.common import async_capture_events
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from tests.conftest import setup_integration
-from tests.test_api import PAYLOAD, URL, UUID
+from tests.test_api import PAYLOAD, URL, UUID, make_payload
 
 COLOR = "sensor.sunset_hill_color"
 
@@ -2682,8 +3029,9 @@ async def test_null_fields_are_present_as_none(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
     """Omitting a key on one path and emitting it on another fires a false change."""
-    payload = {**PAYLOAD, "palette": None}
-    payload["color"] = {**PAYLOAD["color"], "name": None}
+    payload = make_payload(
+        palette=None, color={**PAYLOAD["color"], "name": None}
+    )
     await setup_integration(hass, aioclient_mock, payload)
 
     attrs = hass.states.get(COLOR).attributes
@@ -2717,11 +3065,10 @@ async def test_rotation_emits_exactly_one_state_change(
     aioclient_mock.clear_requests()
     aioclient_mock.get(
         URL,
-        json={
-            **PAYLOAD,
-            "day_index": 9693,
-            "color": {**PAYLOAD["color"], "hex": "#00FF00", "rgb": [0, 255, 0]},
-        },
+        json=make_payload(
+            day_index=9693,
+            color={**PAYLOAD["color"], "hex": "#00FF00", "rgb": [0, 255, 0]},
+        ),
     )
     await coordinator.async_refresh()
     await hass.async_block_till_done()
@@ -2751,10 +3098,12 @@ async def test_outage_keeps_the_colour_available(
 async def test_next_rotation_sensor(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    await setup_integration(hass, aioclient_mock)
+    payload = make_payload()
+    await setup_integration(hass, aioclient_mock, payload)
     state = hass.states.get("sensor.sunset_hill_next_rotation")
     assert state.attributes["device_class"] == "timestamp"
-    assert state.state == "2026-07-16T12:00:00+00:00"
+    expected = dt_util.parse_datetime(payload["next_rotation_at"])
+    assert state.state == dt_util.as_utc(expected).isoformat()
 
 
 async def test_last_updated_is_diagnostic_and_survives_a_hard_failure(
@@ -2771,11 +3120,21 @@ async def test_last_updated_is_diagnostic_and_survives_a_hard_failure(
     coordinator = entry.runtime_data
     aioclient_mock.clear_requests()
     aioclient_mock.get(URL, status=404, json={"error": "neighborhood_not_found"})
+    # BOTH gates must be crossed. The successful setup refresh reset
+    # _not_found_since to None, and _handle_not_found would then set it to `now`,
+    # making the span term timedelta(0) — the definitive path would never be
+    # reached and the assertion below would be tautological.
     coordinator._not_found_count = 99
-    coordinator._not_found_since = coordinator._not_found_since or None
+    coordinator._not_found_since = (
+        dt_util.utcnow() - NOT_FOUND_MIN_SPAN - timedelta(seconds=1)
+    )
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
+    assert coordinator.last_update_success is False
+    # The contrast is the point: the primary entity goes away, the diagnostic
+    # does not.
+    assert hass.states.get(COLOR).state == STATE_UNAVAILABLE
     assert hass.states.get("sensor.sunset_hill_last_updated").state != STATE_UNAVAILABLE
 
 
@@ -2806,7 +3165,11 @@ async def test_unload_leaves_no_lingering_timers(
     entry = await setup_integration(hass, aioclient_mock)
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
-    assert hass.states.get(COLOR) is None
+    # The entity registry writes a restored placeholder for a registered-but-
+    # unloaded entity, so the state object still exists and is `unavailable` —
+    # it is not None. The lingering-timer guarantee this test is named for is
+    # enforced by phcc's autouse verify_cleanup, not by this assertion.
+    assert hass.states.get(COLOR).state == STATE_UNAVAILABLE
 ```
 
 - [ ] **Step 3: Run tests to verify they fail**
@@ -2901,8 +3264,10 @@ async def async_unload_entry(
 ) -> bool:
     """Unload one neighbourhood.
 
-    The coordinator's async_shutdown is auto-registered on the entry because we
-    passed config_entry=entry, so it flushes the pending Store save for us.
+    Store writes are immediate and change-gated, so there is nothing to flush
+    here. DataUpdateCoordinator registers async_shutdown via
+    config_entry.async_on_unload (we passed config_entry=entry), which only
+    cancels the scheduled refresh.
     """
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
@@ -2940,10 +3305,16 @@ class NeighborhueEntity(CoordinatorEntity[NeighborhueCoordinator]):
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.neighborhood_id}_{key}"
         self._attr_translation_key = key
+        # NO default_name here. device_registry classifies DeviceInfo by matching
+        # its key set against DEVICE_INFO_TYPES; default_name only exists in the
+        # "secondary" set, so mixing it with identifiers/name/manufacturer/... 
+        # matches no type at all and raises DeviceInfoError, which
+        # entity_platform swallows by aborting the entity add — NOT ONE entity
+        # gets created. coordinator.device_name already falls back to
+        # f"Neighborhue {id[:8]}".
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, coordinator.neighborhood_id)},
             name=coordinator.device_name,
-            default_name=f"Neighborhue {coordinator.neighborhood_id[:8]}",
             manufacturer="Neighborhue",
             model="Neighborhood",
             entry_type=DeviceEntryType.SERVICE,
@@ -3144,13 +3515,12 @@ from datetime import timedelta
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
-from homeassistant.util import dt as dt_util
 
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from tests.conftest import setup_integration
-from tests.test_api import PAYLOAD
+from tests.test_api import make_payload
 
 STALE = "binary_sensor.sunset_hill_stale"
 
@@ -3175,8 +3545,9 @@ async def test_is_diagnostic(
 async def test_fresh_colour_is_not_stale(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    future = (dt_util.utcnow() + timedelta(hours=5)).isoformat()
-    await setup_integration(hass, aioclient_mock, {**PAYLOAD, "next_rotation_at": future})
+    # make_payload keeps next_rotation_at and seconds_until_rotation consistent;
+    # a hand-edited next_rotation_at would disagree with the scheduler.
+    await setup_integration(hass, aioclient_mock, make_payload(5 * 3600))
     assert hass.states.get(STALE).state == STATE_OFF
 
 
@@ -3184,8 +3555,7 @@ async def test_no_alarm_during_the_grace_period(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
 ) -> None:
     """Without the grace this fires every single morning."""
-    future = (dt_util.utcnow() + timedelta(minutes=1)).isoformat()
-    await setup_integration(hass, aioclient_mock, {**PAYLOAD, "next_rotation_at": future})
+    await setup_integration(hass, aioclient_mock, make_payload(60))
 
     freezer.tick(timedelta(minutes=6))
     async_fire_time_changed(hass)
@@ -3197,8 +3567,7 @@ async def test_no_alarm_during_the_grace_period(
 async def test_turns_on_once_materially_stale(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
 ) -> None:
-    future = (dt_util.utcnow() + timedelta(minutes=1)).isoformat()
-    await setup_integration(hass, aioclient_mock, {**PAYLOAD, "next_rotation_at": future})
+    await setup_integration(hass, aioclient_mock, make_payload(60))
 
     freezer.tick(timedelta(minutes=45))
     async_fire_time_changed(hass)
@@ -3345,7 +3714,7 @@ git commit -m "feat: add stale binary sensor with a grace period"
 - Test: `tests/test_device_trigger.py`
 
 **Interfaces:**
-- Consumes: `const.EVENT_NEIGHBORHUE`, `EVENT_TYPE_COLOR_CHANGED`; the coordinator's `last_event_hex` / `last_event_day_index` from Task 5.
+- Consumes: `const.EVENT_NEIGHBORHUE`, `EVENT_TYPE_COLOR_CHANGED`; the coordinator's `last_event_hex` / `last_event_day_index` and its `async def _persist()` from Task 5.
 - Produces: bus event `neighborhue_event`; `device_trigger.TRIGGER_TYPES = {"color_changed"}`, `async_get_triggers`, `async_attach_trigger`.
 
 Read spec §7.5 and §9. Three decisions that are easy to get wrong:
@@ -3383,13 +3752,21 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClien
 from pytest_unordered import unordered
 
 from tests.conftest import setup_integration
-from tests.test_api import PAYLOAD, URL, UUID
+from tests.test_api import PAYLOAD, URL, UUID, make_payload
 
-GREEN = {
-    **PAYLOAD,
-    "day_index": 9693,
-    "color": {**PAYLOAD["color"], "hex": "#00FF00", "rgb": [0, 255, 0]},
-}
+
+def green_payload() -> dict:
+    """Tomorrow's colour-day, built against the clock at call time.
+
+    Must be a function, not a module constant: make_payload reads the clock, and
+    a constant would freeze it at import time. A payload whose next_rotation_at
+    is already past sends the coordinator down the stale-colour-day branch and
+    no event is ever fired.
+    """
+    return make_payload(
+        day_index=9693,
+        color={**PAYLOAD["color"], "hex": "#00FF00", "rgb": [0, 255, 0]},
+    )
 
 
 async def test_no_event_on_first_install(
@@ -3407,7 +3784,7 @@ async def test_event_fires_once_on_a_colour_change(
     events = async_capture_events(hass, EVENT_NEIGHBORHUE)
 
     aioclient_mock.clear_requests()
-    aioclient_mock.get(URL, json=GREEN)
+    aioclient_mock.get(URL, json=green_payload())
     await entry.runtime_data.async_refresh()
     await hass.async_block_till_done()
 
@@ -3446,11 +3823,10 @@ async def test_palette_change_without_a_new_day_still_fires(
     aioclient_mock.clear_requests()
     aioclient_mock.get(
         URL,
-        json={
-            **PAYLOAD,
-            "palette": "vivid",
-            "color": {**PAYLOAD["color"], "hex": "#39FF14", "rgb": [57, 255, 20]},
-        },
+        json=make_payload(
+            palette="vivid",
+            color={**PAYLOAD["color"], "hex": "#39FF14", "rgb": [57, 255, 20]},
+        ),
     )
     await entry.runtime_data.async_refresh()
     await hass.async_block_till_done()
@@ -3462,14 +3838,17 @@ async def test_palette_change_without_a_new_day_still_fires(
 async def test_rotation_during_downtime_is_announced_once(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
 ) -> None:
-    """HA was down across the rotation; the user must still be told, exactly once."""
+    """HA was down across the rotation; the user must still be told, exactly once.
+
+    No async_shutdown() flush: Store writes are immediate, so the document is
+    already on disk when setup returns.
+    """
     entry = await setup_integration(hass, aioclient_mock)
-    await entry.runtime_data.async_shutdown()
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
 
     aioclient_mock.clear_requests()
-    aioclient_mock.get(URL, json=GREEN)
+    aioclient_mock.get(URL, json=green_payload())
     events = async_capture_events(hass, EVENT_NEIGHBORHUE)
 
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -3483,7 +3862,6 @@ async def test_reload_without_a_rotation_is_silent(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
 ) -> None:
     entry = await setup_integration(hass, aioclient_mock)
-    await entry.runtime_data.async_shutdown()
 
     events = async_capture_events(hass, EVENT_NEIGHBORHUE)
     await hass.config_entries.async_reload(entry.entry_id)
@@ -3501,7 +3879,10 @@ async def test_device_trigger_is_discovered(
     triggers = await async_get_device_automations(
         hass, DeviceAutomationType.TRIGGER, device.id
     )
-    assert triggers == unordered(
+    # Filter by domain: async_get_device_automations also collects triggers from
+    # the domains of the entities on the device, and Task 8's PROBLEM binary
+    # sensor contributes binary_sensor's own "problem"/"no_problem" triggers.
+    assert [t for t in triggers if t["domain"] == DOMAIN] == unordered(
         [
             {
                 "platform": "device",
@@ -3542,7 +3923,7 @@ async def test_device_trigger_fires_an_automation(
     await hass.async_block_till_done()
 
     aioclient_mock.clear_requests()
-    aioclient_mock.get(URL, json=GREEN)
+    aioclient_mock.get(URL, json=green_payload())
     await entry.runtime_data.async_refresh()
     await hass.async_block_till_done()
 
@@ -3567,7 +3948,9 @@ from .const import EVENT_NEIGHBORHUE, EVENT_TYPE_COLOR_CHANGED
 
 Add `self._pending_event: dict[str, Any] | None = None` to `__init__`.
 
-In `_async_update_data`, in the `Fetched` branch, replace `self._persist()` with:
+In `_async_update_data`, in the `Fetched` branch, replace the line
+`await self._persist()` (Task 5 made `_persist` an `async def`, so the call site is
+awaited) with:
 ```python
         changed = self.last_event_hex != fresh.hex
         # Suppress only the genuine first install: a persisted value means we
@@ -3580,8 +3963,9 @@ In `_async_update_data`, in the `Fetched` branch, replace `self._persist()` with
         if should_fire:
             self._pending_event = self._build_event(fresh)
         # Persist BEFORE the event is dispatched, so a crash between the two
-        # cannot double-fire.
-        self._persist()
+        # cannot double-fire. _persist is an async def — a bare call would create
+        # a never-awaited coroutine and write nothing.
+        await self._persist()
 ```
 
 Add:
@@ -3728,6 +4112,7 @@ from __future__ import annotations
 
 from homeassistant.core import HomeAssistant
 from syrupy.assertion import SnapshotAssertion
+from syrupy.filters import props
 
 from pytest_homeassistant_custom_component.components.diagnostics import (
     get_diagnostics_for_config_entry,
@@ -3745,6 +4130,12 @@ async def test_diagnostics_redacts_identifying_fields(
     aioclient_mock: AiohttpClientMocker,
     snapshot: SnapshotAssertion,
 ) -> None:
+    # Do NOT freeze the clock here. hass_client's JWT is minted at real
+    # wall-clock time during fixture setup, so any absolute freezer.move_to
+    # invalidates it and the diagnostics request 401s. Instead, exclude the
+    # clock-derived keys from the snapshot: last_http_ok and clock_skew_seconds
+    # come from utcnow(), and rotated_at/next_rotation_at move because
+    # make_payload is deliberately clock-relative.
     entry = await setup_integration(hass, aioclient_mock)
     result = await get_diagnostics_for_config_entry(hass, hass_client, entry)
 
@@ -3754,13 +4145,19 @@ async def test_diagnostics_redacts_identifying_fields(
     # Operational fields must survive, or reports are unactionable.
     assert result["state"]["consecutive_failures"] == 0
     assert result["payload"]["hex"] == "#E4572E"
-    assert result == snapshot
+    assert result["state"]["last_http_ok"] is not None
+    assert result["state"]["clock_skew_seconds"] == 0
+    assert result == snapshot(
+        exclude=props(
+            "last_http_ok", "clock_skew_seconds", "rotated_at", "next_rotation_at"
+        )
+    )
 ```
 
 - [ ] **Step 2: Run to verify it fails**
 
 Run: `python -m pytest tests/test_diagnostics.py -v`
-Expected: 500 from the diagnostics endpoint — the platform does not exist.
+Expected: `AssertionError: assert 404 == 200` from `get_diagnostics_for_config_entry` — the endpoint returns 404 because the integration ships no diagnostics platform yet.
 
 - [ ] **Step 3: Implement `diagnostics.py`**
 
@@ -3778,8 +4175,10 @@ from . import NeighborhueConfigEntry
 from .const import CONF_NEIGHBORHOOD_ID
 
 # The UUID is a durable handle to a real neighbourhood and the name narrows it
-# to a place. Neither belongs in a public issue thread.
-TO_REDACT = {CONF_NEIGHBORHOOD_ID, "name", "id", "color_name"}
+# to a place. Neither belongs in a public issue thread. color_name is NOT
+# redacted — it is operational, derived from hex, and its absence makes the most
+# common report ("stuck colour") harder to read.
+TO_REDACT = {CONF_NEIGHBORHOOD_ID, "name", "id"}
 
 
 async def async_get_config_entry_diagnostics(
@@ -3892,6 +4291,9 @@ def test_every_emitted_error_key_exists() -> None:
 def test_every_translation_key_has_a_name() -> None:
     keys = set(re.findall(r'_attr_translation_key\s*=\s*"([a-z_]+)"', _source()))
     keys |= set(re.findall(r'super\(\).__init__\(coordinator,\s*"([a-z_]+)"\)', _source()))
+    # Without this guard a drifted regex yields set(), and `set() <= names` is
+    # tautologically true — the test silently stops protecting anything.
+    assert keys, "no translation keys found — check the regex against sensor.py/binary_sensor.py"
     entity_names = {
         name
         for platform in TRANSLATIONS["entity"].values()
@@ -3946,6 +4348,12 @@ permissions: {}
 jobs:
   hacs:
     runs-on: ubuntu-latest
+    # hacs/action defaults comment: "true" and posts a PR comment with
+    # ${{ github.token }}; with workflow-level permissions: {} the token has no
+    # scopes and both checkout and the comment fail.
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
       - name: HACS validation
@@ -3955,12 +4363,14 @@ jobs:
 
   hassfest:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: home-assistant/actions/hassfest@master
 ```
 
-`hacs/action` defaults `github_token` to `${{ github.token }}`; no `env` block is needed.
+`hacs/action` defaults `github_token` to `${{ github.token }}`; no `env` block is needed, but the job-level `permissions` above are.
 
 `.github/workflows/test.yml`:
 ```yaml
@@ -3973,6 +4383,8 @@ permissions: {}
 jobs:
   pytest:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -4073,4 +4485,6 @@ Checked after writing, against the spec:
 
 **Type consistency.** `neighborhood_id`, `last_http_ok`, `retained`, `retained_source`, `serving_retained`, `consecutive_failures`, `first_failure_at`, `last_error`, `rotation_offset`, `device_name`, `last_event_hex`, `last_event_day_index`, `async_remove_store` are used identically across Tasks 3–10. `Neighborhood` field names (`hex`, `color_name`, not `name` for the colour) are consistent between `api.py`, the attribute set, the Store document and the event payload.
 
-**One known soft spot, flagged rather than hidden:** three API calls could not be verified against the installed HA version at planning time — `Store.async_save_delayed_data` (Task 5), `dr.async_get_device_by_identifier` (Task 9), and `AddConfigEntryEntitiesCallback` (Task 7). Each carries an inline fallback note. Confirm them against the installed version at implementation time rather than assuming.
+**Clock discipline.** `tests/test_api.py::PAYLOAD` is a frozen literal used only by the pure `api.py` parsing tests. Every test above `api.py` — coordinator, scheduling, storage, config flow, sensors, binary sensor, device trigger, diagnostics — builds its payload with `make_payload()`, whose `rotated_at` / `next_rotation_at` are derived from the current (possibly frozen) clock. This is load-bearing, not tidiness: the coordinator branches on `utcnow() >= retained.next_rotation_at` (stale colour-day) and on the persisted fetch age, and a fixed absolute date in the past silently routes those tests through the wrong branch.
+
+**Two known soft spots, flagged rather than hidden:** `dr.async_get_device_by_identifier` (Task 9) and `AddConfigEntryEntitiesCallback` (Task 7) could not be verified against the installed HA version at planning time. Each carries an inline fallback note. Confirm them against the installed version at implementation time rather than assuming.
