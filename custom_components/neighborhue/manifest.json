@@ -2,6 +2,7 @@
   "domain": "neighborhue",
   "name": "Neighborhue",
   "codeowners": ["@andyshinn"],
+  "config_flow": true,
   "documentation": "https://github.com/andyshinn/neighborhue-ha",
   "integration_type": "service",
   "iot_class": "cloud_polling",

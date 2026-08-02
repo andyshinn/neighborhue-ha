@@ -1,0 +1,68 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add a neighborhood",
+        "description": "Paste your neighborhood ID or its link.",
+        "data": {
+          "neighborhood_id": "Neighborhood ID or link",
+          "name": "Name",
+          "base_url": "API base URL"
+        },
+        "data_description": {
+          "neighborhood_id": "The UUID you received when the neighborhood was created. A full link works too.",
+          "name": "Optional. Overrides the name reported by the service, and names the device.",
+          "base_url": "Only change this if you run your own Neighborhue instance."
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure neighborhood",
+        "data": {
+          "neighborhood_id": "Neighborhood ID or link",
+          "name": "Name",
+          "base_url": "API base URL"
+        }
+      }
+    },
+    "error": {
+      "invalid_id": "That does not look like a neighborhood ID. Paste the UUID or the full link.",
+      "cannot_connect": "Could not reach the Neighborhue service. Check your connection and try again.",
+      "neighborhood_not_found": "No neighborhood exists with that ID.",
+      "unknown": "The service returned something unexpected. Please try again."
+    },
+    "abort": {
+      "already_configured": "That neighborhood is already set up.",
+      "already_in_progress": "That neighborhood is already being set up in another window.",
+      "reconfigure_successful": "Neighborhood updated.",
+      "unique_id_mismatch": "That ID belongs to a different neighborhood. Add it as a new entry instead."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Neighborhue options",
+        "data": {
+          "safety_interval": "Safety check interval (minutes)"
+        },
+        "data_description": {
+          "safety_interval": "How often to check between rotations. The color is always refreshed at the rotation itself, so this only catches missed updates."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "color": { "name": "Color" },
+      "next_rotation": { "name": "Next rotation" },
+      "last_updated": { "name": "Last updated" }
+    },
+    "binary_sensor": {
+      "stale": { "name": "Stale" }
+    }
+  },
+  "device_automation": {
+    "trigger_type": {
+      "color_changed": "Color changed"
+    }
+  }
+}
