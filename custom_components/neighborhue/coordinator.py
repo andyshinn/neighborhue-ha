@@ -165,7 +165,13 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         self._note_http_ok()
         fresh = result.neighborhood
 
-        if self._is_stale_colour_day(fresh) and not self._rotation_gave_up:
+        # Evaluated once: the flag-clearing decision below must see the same
+        # verdict the ladder-retry branch acted on, not a second, potentially
+        # different, call (the method is pure, but re-deriving the same fact
+        # twice invites the two call sites drifting apart under future edits).
+        stale = self._is_stale_colour_day(fresh)
+
+        if stale and not self._rotation_gave_up:
             if self._rotation_retries < ROTATION_RETRY_MAX_ATTEMPTS:
                 # The edge is still serving the previous colour-day (upstream
                 # sets max-age=60 with stale-while-revalidate=60, so a body up
@@ -182,10 +188,14 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
             # served below; only the schedule and the no-cache header change.
             self._rotation_gave_up = True
 
-        is_new_day = self._retained is None or fresh.day_index != self._retained.day_index
-        if is_new_day:
-            # A genuinely new day_index is the only thing that lets us stop
-            # giving up and resume rotation-anchored scheduling.
+        if not stale:
+            # The flag guards against a STUCK EDGE. The proof the edge is no
+            # longer stuck is that we are about to commit a payload that is
+            # NOT a stale echo of the retained colour-day -- whether or not
+            # the day itself rolled over. Gating this on day_index alone (as
+            # opposed to staleness) left a mid-day palette change that arrives
+            # while the flag is set pinned at the safety interval for up to
+            # that whole interval, even though the edge had plainly recovered.
             self._rotation_gave_up = False
 
         self._rotation_retries = 0

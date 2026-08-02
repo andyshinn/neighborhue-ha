@@ -243,23 +243,53 @@ async def test_jitter_applies_from_the_first_backoff_step(
     near-zero-width or one-sided range, independent draws would collapse to
     (at most) one or two distinct values with overwhelming probability.
 
-    30 draws, not 6: the first rung (30 s) equals MIN_UPDATE_INTERVAL exactly,
-    so `max(MIN_UPDATE_INTERVAL, 30 * uniform(0.5, 1.5))` floors roughly HALF
-    of all draws (every multiplier <= 1.0) to precisely 30.0 -- that is the
-    floor working as intended, not a bug. With only 6 draws, the ~1.6%
-    (0.5**6) chance that all 6 land in the floored half is a real, observed
-    source of flakiness. At 30 draws the same coincidence is ~(0.5**30), i.e.
-    negligible, while still failing hard if jitter (the upper, unfloored half
-    of the range) were removed entirely.
+    `len(firsts) > 1` alone is silent to two more variants, caught only by the
+    two extra assertions below: `random.uniform(0.99, 1.01)` (a near-fixed
+    jitter, technically nonzero-width) and `random.uniform(1.0, 1.5)` (upside
+    jitter only, no downward jitter at all). Both still satisfy
+    `len(firsts) > 1` -- the near-fixed range spans a sliver above and below
+    30 * 1.0, and the one-sided range spans widely upward -- so a bare
+    "more than one distinct value" check does not pin down width or
+    sidedness.
+
+    base = 30.0 (== MIN_UPDATE_INTERVAL, the first ladder rung and the value
+    `_schedule_backoff` floors to). Correct code computes
+    `max(MIN_UPDATE_INTERVAL, base * uniform(0.5, 1.5))`:
+
+      - u <= 1.0 (half the [0.5, 1.5] range, i.e. P = 0.5) floors to exactly
+        `base`.
+      - u > 1.25 (the top quarter of the range, i.e. P = 0.25) exceeds
+        `base * 1.25` = 37.5, unfloored.
+
+    So with n draws:
+      - `min(firsts) == base` fails only if EVERY draw misses the floor:
+        P(false failure) = 0.5 ** n.
+      - `max(firsts) > base * 1.25` fails only if EVERY draw stays <= 37.5:
+        P(false failure) = 0.75 ** n.
+
+    At n = 60: 0.5**60 ~= 8.7e-19 and 0.75**60 ~= 3.2e-8 -- the worse of the
+    two is already a false-failure rate of roughly 1 in 30 million, several
+    orders of magnitude below the ~1.6% (0.5**6) flake fix round 1 had to
+    chase down in this exact test with only 6 draws.
+
+    Both target variants then fail DETERMINISTICALLY, not probabilistically:
+      - `uniform(1.0, 1.5)`: every draw is strictly > base except the
+        measure-zero point u == 1.0, so `min(firsts) == base` fails with
+        probability ~1 in practice.
+      - `uniform(0.99, 1.01)`: every draw is <= base * 1.01 = 30.3, so
+        `max(firsts) > base * 1.25` (37.5) fails with probability 1.
     """
     aioclient_mock.get(URL, status=500, text="boom")
+    base = MIN_UPDATE_INTERVAL.total_seconds()
     firsts = set()
-    for _ in range(30):
+    for _ in range(60):
         c = build(hass)
         await c.async_refresh()  # _schedule_backoff runs before the raise
         assert c.consecutive_failures == 1
         firsts.add(c.update_interval.total_seconds())
     assert len(firsts) > 1
+    assert min(firsts) == base
+    assert max(firsts) > base * 1.25
 
 
 async def test_recovery_restores_rotation_scheduling(
@@ -476,16 +506,18 @@ async def test_new_day_after_give_up_resumes_rotation_scheduling(
 ) -> None:
     """Giving up on one stale colour-day must not poison scheduling forever.
 
-    `_rotation_gave_up` is only supposed to clear when a commit brings a
-    genuinely new day_index. Neither give-up test above ever exercises that
-    clearing -- both stay on the SAME stale day for their whole steady-state
-    loop, so a mutant that never clears the flag (or clears it unconditionally
-    every commit, which would just mask the intended stickiness) is silent
-    against them. This drives the ladder to exhaustion, confirms the pinned
-    safety-interval steady state, and then lets a genuinely new day arrive:
-    only then should normal rotation-anchored scheduling resume, landing on
-    the new day's own seconds_until_rotation rather than staying pinned to
-    SAFETY.
+    `_rotation_gave_up` clears whenever a commit is NOT a stale echo of the
+    retained colour-day -- a new day_index is one way that happens, but not
+    the only one (see test_mid_day_palette_change_while_given_up_clears_the_flag
+    for the other: a same-day hex change). Neither give-up test above ever
+    exercises clearing at all -- both stay on the SAME stale day, same hex,
+    for their whole steady-state loop, so a mutant that never clears the flag
+    (or clears it unconditionally every commit, which would just mask the
+    intended stickiness) is silent against them. This drives the ladder to
+    exhaustion, confirms the pinned safety-interval steady state, and then
+    lets a genuinely new day arrive: only then should normal rotation-anchored
+    scheduling resume, landing on the new day's own seconds_until_rotation
+    rather than staying pinned to SAFETY.
     """
     aioclient_mock.get(URL, json=make_payload(30, day_index=9692))
     coordinator = build(hass)
@@ -505,6 +537,56 @@ async def test_new_day_after_give_up_resumes_rotation_scheduling(
     assert coordinator.data.day_index == 9693
     assert coordinator.update_interval == timedelta(
         seconds=2 * 3600 + coordinator.rotation_offset
+    )
+
+
+async def test_mid_day_palette_change_while_given_up_clears_the_flag(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    """A same-day palette change must resume rotation scheduling immediately.
+
+    Concrete failure this guards against: a stuck CDN edge exhausts the ladder
+    on day 9692 -> `_rotation_gave_up` sticks True, update_interval pinned at
+    SAFETY. Later THE SAME DAY, a genuine mid-day palette change arrives 10
+    minutes before the real 9692 -> 9693 rotation. It is not a cache echo
+    (different hex), so it commits -- but the OLD clear condition
+    (`fresh.day_index != retained.day_index`) never fires because the day
+    hasn't rolled, so the flag stays set and the schedule stays pinned at
+    SAFETY (6 h) instead of the ~610 s `_schedule_from` should compute. Day
+    9693 would then go undetected for up to ~6 h after it was actually
+    fetchable.
+
+    The fix clears `_rotation_gave_up` whenever the commit is proven NOT to be
+    a stale echo (`_is_stale_colour_day` is False) -- which is true here
+    because the hex differs, independent of day_index.
+    """
+    aioclient_mock.get(URL, json=make_payload(30, day_index=9692))
+    coordinator = build(hass)
+    await coordinator.async_refresh()
+
+    freezer.tick(timedelta(seconds=90))
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, json=make_payload(-60, day_index=9692))
+    for _ in range(ROTATION_RETRY_MAX_ATTEMPTS + 1):
+        await coordinator.async_refresh()
+    assert coordinator.update_interval == SAFETY  # given up
+    assert coordinator._rotation_gave_up is True
+
+    # Same day, new hex, arriving 10 minutes before the real rotation.
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(
+        URL,
+        json=make_payload(
+            600, day_index=9692, color={**PAYLOAD["color"], "hex": "#123456"}
+        ),
+    )
+    await coordinator.async_refresh()
+
+    assert coordinator.data.day_index == 9692
+    assert coordinator.data.hex == "#123456"
+    assert coordinator._rotation_gave_up is False
+    assert coordinator.update_interval == timedelta(
+        seconds=600 + coordinator.rotation_offset
     )
 
 
