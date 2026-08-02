@@ -347,3 +347,176 @@ async def test_restore_with_unparseable_fetched_at_does_not_raise(
 
     assert coordinator.retained is None
     assert coordinator.retained_source is None
+
+
+async def test_non_dict_store_document_is_rejected(
+    hass: HomeAssistant, hass_storage: dict
+) -> None:
+    """A `Store.async_load()` that returns something other than a dict must be ignored.
+
+    Calling `_async_restore` directly (not through `_async_setup`) is required
+    for this guard to have teeth: mutating `if not isinstance(stored, dict)`
+    to `if stored is None` still leaves `_retained` unset for a list, because
+    the resulting `AttributeError` from `stored.get(...)` on a list would
+    escape `_async_restore` and only gets swallowed one frame up, in
+    `_async_setup`'s bare `except Exception` — so a black-box test that goes
+    through `async_config_entry_first_refresh` cannot distinguish "the guard
+    returned early" from "an exception escaped and was caught elsewhere".
+    Calling `_async_restore` directly makes the distinction observable: it
+    must return with no exception at all when the guard is intact.
+    """
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="entry1", data={})
+    entry.add_to_hass(hass)
+    hass_storage[f"{DOMAIN}.entry1"] = {
+        "version": STORAGE_VERSION,
+        "key": f"{DOMAIN}.entry1",
+        "data": ["not", "a", "dict"],
+    }
+    coordinator = build_with_entry(hass, entry)
+
+    await coordinator._async_restore()  # must not raise
+
+    assert coordinator.retained is None
+    assert coordinator.retained_source != "store"
+
+
+async def test_from_dict_rejection_is_not_papered_over_with_a_synthetic_payload(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
+) -> None:
+    """A corrupt stored payload must be discarded outright, not substituted.
+
+    `test_corrupt_storage_degrades_gracefully` mocks a SUCCESSFUL network
+    fetch, so it is satisfied whether or not the corrupt document was
+    actually rejected: the network fetch alone would produce
+    `coordinator.data.hex == "#E4572E"` regardless. This variant takes the
+    network down instead, so the only way `coordinator.retained` can end up
+    populated is if `_async_restore` fabricated something from the corrupt
+    document rather than raising and being discarded.
+    """
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="entry1", data={})
+    entry.add_to_hass(hass)
+    hass_storage[f"{DOMAIN}.entry1"] = {
+        "version": STORAGE_VERSION,
+        "key": f"{DOMAIN}.entry1",
+        "data": {
+            "neighborhood_id": UUID,
+            "fetched_at": dt_util.utcnow().isoformat(),
+            "payload": {"hex": "banana"},
+        },
+    }
+
+    aioclient_mock.get(URL, status=500, text="boom")
+    coordinator = build_with_entry(hass, entry)
+    with pytest.raises(ConfigEntryNotReady):
+        await coordinator.async_config_entry_first_refresh()
+
+    assert coordinator.retained is None
+
+
+async def test_persist_is_never_called_on_the_retained_on_failure_path(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
+) -> None:
+    """The store must not be written to while every fetch is failing.
+
+    This is the http_ok vs refresh_ok distinction: writing on every retained
+    return (as opposed to only on http_ok) would mean the backoff ladder's
+    30 s-interval retries during an outage turn into hundreds of SD-card
+    writes. Comparing the persisted *document* before and after is not
+    enough to catch this: on the retain path `last_http_ok` and `_retained`
+    are both frozen (neither `_note_http_ok` nor a fresh fetch ran), so a
+    write on that path would re-save byte-identical content and a
+    content-equality assertion would pass either way. Count actual
+    `Store.async_save` invocations instead.
+    """
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="entry1", data={})
+    entry.add_to_hass(hass)
+    aioclient_mock.get(URL, json=make_payload())
+
+    coordinator = build_with_entry(hass, entry)
+    await coordinator.async_config_entry_first_refresh()
+
+    save_calls = 0
+    original_save = coordinator._store.async_save
+
+    async def counting_save(data: Any) -> None:
+        nonlocal save_calls
+        save_calls += 1
+        await original_save(data)
+
+    coordinator._store.async_save = counting_save
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=500, text="boom")
+    for _ in range(5):
+        await coordinator.async_refresh()
+
+    assert coordinator.serving_retained is True  # sanity: genuinely on the retain path
+    assert save_calls == 0
+
+
+async def test_two_cold_starting_entries_during_an_outage_each_restore_their_own(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
+) -> None:
+    """The named nasty scenario: cold start, API down, two neighbourhoods.
+
+    `test_two_entries_do_not_share_storage` only exercises the WRITE side —
+    both entries fetch successfully there. The scenario this whole feature
+    exists for is a cold start during an outage with two config entries
+    already holding distinct stored payloads; each must restore its OWN
+    colour and id, not the other's and not a blend.
+    """
+    entry_a = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="a", data={})
+    entry_b = MockConfigEntry(domain=DOMAIN, unique_id=OTHER_UUID, entry_id="b", data={})
+    entry_a.add_to_hass(hass)
+    entry_b.add_to_hass(hass)
+
+    now = dt_util.utcnow().isoformat()
+    doc_a = storage_doc(UUID, now, make_payload())
+    doc_a["key"] = f"{DOMAIN}.a"
+    hass_storage[f"{DOMAIN}.a"] = doc_a
+
+    doc_b = storage_doc(
+        OTHER_UUID, now, make_payload(id=OTHER_UUID, color={**PAYLOAD["color"], "hex": "#00FF00"})
+    )
+    doc_b["key"] = f"{DOMAIN}.b"
+    hass_storage[f"{DOMAIN}.b"] = doc_b
+
+    other_url = f"{BASE}/v1/neighborhoods/{OTHER_UUID}"
+    aioclient_mock.get(URL, status=500, text="boom")
+    aioclient_mock.get(other_url, status=500, text="boom")
+
+    coord_a = build_with_entry(hass, entry_a, UUID)
+    coord_b = build_with_entry(hass, entry_b, OTHER_UUID)
+    await coord_a.async_config_entry_first_refresh()
+    await coord_b.async_config_entry_first_refresh()
+
+    assert coord_a.retained_source == "store"
+    assert coord_b.retained_source == "store"
+    assert coord_a.data.id == UUID
+    assert coord_b.data.id == OTHER_UUID
+    assert coord_a.data.hex == "#E4572E"
+    assert coord_b.data.hex == "#00FF00"
+
+
+async def test_restore_sets_last_http_ok_from_the_persisted_fetch_time(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
+) -> None:
+    """A cold-start restore must populate `last_http_ok`, not just `retained`.
+
+    `last_http_ok` feeds the last_updated sensor (Task 7) and the stale
+    binary sensor (Task 8): if a restore silently dropped it, both would
+    report "never contacted" even though a payload is being served.
+    """
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="entry1", data={})
+    entry.add_to_hass(hass)
+    fetched_at = dt_util.utcnow().isoformat()
+    doc = storage_doc(UUID, fetched_at, make_payload())
+    doc["key"] = f"{DOMAIN}.entry1"
+    hass_storage[f"{DOMAIN}.entry1"] = doc
+
+    aioclient_mock.get(URL, status=500, text="boom")
+    coordinator = build_with_entry(hass, entry)
+    await coordinator.async_config_entry_first_refresh()
+
+    assert coordinator.retained_source == "store"
+    assert coordinator.last_http_ok == dt_util.as_utc(dt_util.parse_datetime(fetched_at))
