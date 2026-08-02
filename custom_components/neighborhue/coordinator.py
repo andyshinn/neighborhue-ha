@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import random
 from datetime import datetime, timedelta
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -24,6 +26,7 @@ from .const import (
     BACKOFF_LADDER,
     DOMAIN,
     LOGGER,
+    MAX_RESTORE_AGE,
     MIN_UPDATE_INTERVAL,
     NOT_FOUND_MIN_SPAN,
     NOT_FOUND_THRESHOLD,
@@ -31,6 +34,7 @@ from .const import (
     ROTATION_OFFSET_SPAN,
     ROTATION_RETRY_LADDER,
     ROTATION_RETRY_MAX_ATTEMPTS,
+    STORAGE_VERSION,
 )
 
 
@@ -84,6 +88,12 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         self._etag: str | None = None
         self._retained: Neighborhood | None = None
 
+        self._store: Store[dict[str, Any]] = Store(
+            hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}"
+        )
+        self.last_event_hex: str | None = None
+        self.last_event_day_index: int | None = None
+
         # Observability state, surfaced by diagnostics and the last_updated sensor.
         self.last_http_ok: datetime | None = None
         self.consecutive_failures = 0
@@ -99,6 +109,84 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
     def retained(self) -> Neighborhood | None:
         """The last payload we hold, if any."""
         return self._retained
+
+    async def _async_setup(self) -> None:
+        """Load the persisted payload before the first fetch.
+
+        Runs exactly once per setup, strictly before _async_update_data. This
+        method MUST NOT raise: core's __wrap_async_setup swallows any exception,
+        skips the fetch entirely, and converts the entry to SETUP_RETRY with no
+        entities at all.
+        """
+        try:
+            await self._async_restore()
+        except Exception:  # noqa: BLE001 - a bad file must never block setup
+            LOGGER.debug(
+                "Neighborhue %s could not restore stored state; starting empty",
+                self.neighborhood_id[:8],
+                exc_info=True,
+            )
+
+    async def _async_restore(self) -> None:
+        stored = await self._store.async_load()
+        if not isinstance(stored, dict):
+            return
+
+        if stored.get("neighborhood_id") != self.neighborhood_id:
+            LOGGER.debug("Stored payload belongs to another neighbourhood; discarding")
+            return
+
+        fetched_at = dt_util.parse_datetime(stored.get("fetched_at") or "")
+        if fetched_at is None:
+            return
+
+        # Gate on the persisted FETCH time, not on the payload's rotated_at:
+        # rotated_at is an upstream value the caller does not control, and a
+        # rotated_at gate silently discards a payload fetched five minutes ago.
+        fetched_at = dt_util.as_utc(fetched_at)
+        age = dt_util.utcnow() - fetched_at
+        if age > MAX_RESTORE_AGE:
+            LOGGER.debug("Stored colour was fetched %s ago; discarding", age)
+            return
+
+        neighborhood = Neighborhood.from_dict(stored.get("payload"))
+
+        self._retained = neighborhood
+        self.retained_source = "store"
+        self.last_http_ok = dt_util.as_utc(fetched_at)
+        self.last_event_hex = stored.get("last_event_hex")
+        self.last_event_day_index = stored.get("last_event_day_index")
+
+    async def _persist(self) -> None:
+        """Write the current payload and the time we last reached the service.
+
+        Called on every http_ok (200 AND 304), never on the retained-on-failure
+        path. Deliberately NOT gated on the payload having changed: `fetched_at`
+        must mean "when we last actually reached the service", and a change gate
+        would freeze it at the last colour change — so after a restart mid-outage
+        the last_updated sensor would under-report by up to a whole rotation
+        period, in exactly the scenario this persistence exists for.
+
+        The cost is ~4-5 small writes a day (one per successful refresh), which
+        is not worth engineering around. The write is immediate, so there is no
+        pending state to flush and NO async_shutdown override is needed.
+        """
+        if self._retained is None:
+            return
+
+        await self._store.async_save(
+            {
+                "neighborhood_id": self.neighborhood_id,
+                "fetched_at": (self.last_http_ok or dt_util.utcnow()).isoformat(),
+                "last_event_hex": self.last_event_hex,
+                "last_event_day_index": self.last_event_day_index,
+                "payload": self._retained.as_dict(),
+            }
+        )
+
+    async def async_remove_store(self) -> None:
+        """Delete the persisted payload."""
+        await self._store.async_remove()
 
     async def _async_update_data(self) -> Neighborhood:
         """Fetch, or fall back to the retained payload.
@@ -158,6 +246,7 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
                 self._rotation_gave_up = True
                 self._rotation_retries = 0
                 self.update_interval = self._safety_interval
+            await self._persist()
             return self._retained
 
         assert isinstance(result, Fetched)
@@ -205,6 +294,7 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
             self.update_interval = self._safety_interval
         else:
             self._schedule_from(fresh)
+        await self._persist()
         return fresh
 
     def _note_http_ok(self) -> None:
