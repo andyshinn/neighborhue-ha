@@ -1,0 +1,58 @@
+"""Static checks on the files HACS and hassfest validate."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+
+REPO = Path(__file__).parent.parent
+INTEGRATION = REPO / "custom_components" / "neighborhue"
+
+
+def _load(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_manifest_keys_are_sorted() -> None:
+    """hassfest requires domain, name, then strict alphabetical order."""
+    keys = list(_load(INTEGRATION / "manifest.json"))
+    assert keys[:2] == ["domain", "name"]
+    assert keys[2:] == sorted(keys[2:])
+
+
+def test_manifest_required_keys() -> None:
+    manifest = _load(INTEGRATION / "manifest.json")
+    assert manifest["domain"] == "neighborhue"
+    # Shape, not value — Task 11's release automation bumps this.
+    assert re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
+    assert manifest["integration_type"] == "service"
+    assert manifest["iot_class"] == "cloud_polling"
+    # No third-party runtime dependencies, ever.
+    assert manifest["requirements"] == []
+    for key in ("documentation", "issue_tracker", "codeowners"):
+        assert manifest[key]
+
+
+def test_hacs_json() -> None:
+    hacs = _load(REPO / "hacs.json")
+    assert hacs["name"] == "Neighborhue"
+    assert hacs["content_in_root"] is False
+    assert hacs["homeassistant"] == "2025.12.0"
+    # Undocumented no-op; must not be reintroduced.
+    assert "render_readme" not in hacs
+
+
+def test_license_exists() -> None:
+    """HACS validation fails without an OSI-approved license."""
+    assert (REPO / "LICENSE").is_file()
+
+
+def test_no_strings_json() -> None:
+    """Custom integrations must ship translations/en.json only."""
+    assert not (INTEGRATION / "strings.json").exists()
+
+
+def test_custom_components_is_a_package() -> None:
+    """Without this file the integration cannot be imported in tests."""
+    assert (REPO / "custom_components" / "__init__.py").is_file()
