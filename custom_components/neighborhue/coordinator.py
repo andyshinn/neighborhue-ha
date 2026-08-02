@@ -7,7 +7,8 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -25,6 +26,8 @@ from .const import (
     BACKOFF_GIVE_UP_AFTER,
     BACKOFF_LADDER,
     DOMAIN,
+    EVENT_NEIGHBORHUE,
+    EVENT_TYPE_COLOR_CHANGED,
     LOGGER,
     MAX_RESTORE_AGE,
     MIN_UPDATE_INTERVAL,
@@ -105,6 +108,13 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         )
         self.last_event_hex: str | None = None
         self.last_event_day_index: int | None = None
+        # Set by _async_update_data when a colour change is detected, consumed
+        # (and cleared) by _async_refresh_finished once self.data is committed.
+        # Queuing rather than firing immediately keeps the dispatch out of
+        # _async_update_data, whose return value core may route through
+        # non-committing paths (e.g. async_set_updated_data never calls
+        # _async_refresh_finished).
+        self._pending_event: dict[str, Any] | None = None
 
         # Observability state, surfaced by diagnostics and the last_updated sensor.
         self.last_http_ok: datetime | None = None
@@ -300,6 +310,17 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
                 self._rotation_retries += 1
                 self._schedule_rotation_retry()
                 assert self._retained is not None
+                # This is a confirmed 200 (http_ok already noted above), just
+                # one whose body is a stale echo of the retained colour-day.
+                # Persist here for the same reason _persist()'s docstring
+                # gives for the 304 path: fetched_at must track actual last
+                # contact, not the last COMMITTED payload, or a restart mid
+                # retry-ladder makes the last_updated sensor under-report by
+                # up to ~98.5 minutes (the full ladder) plus one safety
+                # interval. self._retained is unchanged, so this is a cheap,
+                # bounded burst of writes confined to the retry window, not a
+                # new steady-state cost.
+                await self._persist()
                 return self._retained
             # Cap reached: give up on THIS colour-day rather than restarting
             # the ladder every safety interval forever (spec §7.1 "falls
@@ -324,8 +345,55 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
             self.update_interval = self._safety_interval
         else:
             self._schedule_from(fresh)
+
+        changed = self.last_event_hex != fresh.hex
+        # Suppress only the genuine first install: a persisted value means we
+        # have announced something before, so a difference is a real change,
+        # even if it happened while Home Assistant was down.
+        should_fire = self.last_event_hex is not None and changed
+        if changed:
+            self.last_event_hex = fresh.hex
+            self.last_event_day_index = fresh.day_index
+        if should_fire:
+            self._pending_event = self._build_event(fresh)
+        # Persist BEFORE the event is dispatched, so a crash between the two
+        # cannot double-fire. _persist is an async def -- a bare call would
+        # create a never-awaited coroutine and write nothing.
         await self._persist()
         return fresh
+
+    def _build_event(self, neighborhood: Neighborhood) -> dict[str, Any]:
+        device_id = None
+        if self.config_entry is not None:
+            device = dr.async_get(self.hass).async_get_device(
+                identifiers={(DOMAIN, self.neighborhood_id)}
+            )
+            # The device does not exist until the first entity is added, i.e.
+            # it is absent during async_config_entry_first_refresh.
+            device_id = device.id if device else None
+        return {
+            "type": EVENT_TYPE_COLOR_CHANGED,
+            "device_id": device_id,
+            "id": self.neighborhood_id,
+            "name": neighborhood.name,
+            "hex": neighborhood.hex,
+            "rgb": list(neighborhood.rgb),
+            "hsl": list(neighborhood.hsl),
+            "color_name": neighborhood.color_name,
+            "palette": neighborhood.palette,
+            "day_index": neighborhood.day_index,
+            "rotated_at": neighborhood.rotated_at.isoformat(),
+            "timezone": neighborhood.timezone,
+            "rotation_hour": neighborhood.rotation_hour,
+        }
+
+    @callback
+    def _async_refresh_finished(self) -> None:
+        """Dispatch the queued event once self.data is committed."""
+        if self._pending_event is None:
+            return
+        payload, self._pending_event = self._pending_event, None
+        self.hass.bus.async_fire(EVENT_NEIGHBORHUE, payload)
 
     def _note_http_ok(self) -> None:
         """Record that a 200 or 304 was actually served."""

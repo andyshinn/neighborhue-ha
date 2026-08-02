@@ -297,6 +297,49 @@ async def test_not_modified_branch_also_persists(
     assert stored["payload"]["hex"] == "#E4572E"
 
 
+async def test_stale_colour_day_retry_also_persists(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    hass_storage: dict,
+    freezer,
+) -> None:
+    """A stale-echo retry (Task 9's open question) still counts as contact.
+
+    The rotation-retry ladder's early `return self._retained` in the Fetched
+    branch is a confirmed HTTP 200 -- `_note_http_ok` already ran -- even
+    though the body is a cache echo of the previous colour-day and the
+    payload is not committed. Task 5 left open whether that branch should
+    also persist; Task 9 decided yes, for the same reason
+    test_not_modified_branch_also_persists gives for the 304 path:
+    `fetched_at` must track actual last contact, not the last committed
+    payload, or a restart mid retry-ladder makes the last_updated sensor
+    under-report by up to the whole ~98.5-minute ladder plus one safety
+    interval.
+    """
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="entry1", data={})
+    entry.add_to_hass(hass)
+    aioclient_mock.get(URL, json=make_payload(30, day_index=9692))
+
+    coordinator = build_with_entry(hass, entry)
+    await coordinator.async_config_entry_first_refresh()
+    first_contact = hass_storage[f"{DOMAIN}.entry1"]["data"]["fetched_at"]
+
+    # Past the rotation instant, but the edge still serves the SAME
+    # colour-day/hex: a stale echo, which sends the coordinator down the
+    # early-return branch of the retry ladder rather than committing.
+    freezer.tick(timedelta(seconds=90))
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, json=make_payload(-60, day_index=9692))
+    await coordinator.async_refresh()
+
+    assert coordinator.data.seconds_until_rotation == 30  # still withheld, not committed
+    assert coordinator._rotation_retries == 1  # sanity: genuinely on the ladder
+
+    stored = hass_storage[f"{DOMAIN}.entry1"]["data"]
+    assert stored["fetched_at"] > first_contact
+    assert stored["payload"]["hex"] == "#E4572E"  # unchanged: still the retained payload
+
+
 async def test_persist_is_a_noop_without_a_retained_payload(
     hass: HomeAssistant, hass_storage: dict
 ) -> None:
