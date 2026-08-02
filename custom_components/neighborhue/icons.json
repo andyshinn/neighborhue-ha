@@ -1,5 +1,14 @@
 {
   "entity": {
+    "binary_sensor": {
+      "stale": {
+        "default": "mdi:clock-alert-outline",
+        "state": {
+          "off": "mdi:clock-check-outline",
+          "on": "mdi:clock-alert-outline"
+        }
+      }
+    },
     "sensor": {
       "color": { "default": "mdi:palette" },
       "next_rotation": { "default": "mdi:clock-outline" },

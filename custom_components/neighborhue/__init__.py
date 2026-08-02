@@ -25,7 +25,7 @@ from .coordinator import NeighborhueCoordinator, storage_key
 
 type NeighborhueConfigEntry = ConfigEntry[NeighborhueCoordinator]
 
-PLATFORMS: list[Platform] = [Platform.SENSOR]
+PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: NeighborhueConfigEntry) -> bool:
