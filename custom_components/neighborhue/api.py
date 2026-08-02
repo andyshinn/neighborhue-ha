@@ -58,16 +58,53 @@ def _require_int(value: Any, field: str) -> int:
     return value
 
 
-def _require_triple(value: Any, field: str) -> list[int]:
+def _coerce_int_component(value: Any, field: str) -> int:
+    """Coerce one rgb/hsl component to int, tolerating a whole-number float.
+
+    Spec §5 requires rgb/hsl "coerced to list[int]", not merely validated as
+    already-int — a Store document that has round-tripped through a
+    serialisation layer that does not preserve the int/float distinction (or a
+    tuple instead of a list) must still normalise cleanly. A non-whole float,
+    a bool, or any other type is rejected, same as `_require_int`.
+    """
+    if isinstance(value, bool):
+        raise NeighborhueInvalidResponse(f"{field} is not an int: {value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    raise NeighborhueInvalidResponse(f"{field} is not an int: {value!r}")
+
+
+def _require_triple(
+    value: Any, field: str, bounds: tuple[tuple[int, int], ...] | None = None
+) -> list[int]:
     if not isinstance(value, (list, tuple)) or len(value) != 3:
         raise NeighborhueInvalidResponse(f"{field} is not a 3-element list: {value!r}")
-    return [_require_int(v, field) for v in value]
+    result = [_coerce_int_component(v, field) for v in value]
+    if bounds is not None:
+        for component, (low, high) in zip(result, bounds, strict=True):
+            if not (low <= component <= high):
+                raise NeighborhueInvalidResponse(
+                    f"{field} component {component!r} out of range [{low}, {high}]"
+                )
+    return result
 
 
 def _require_datetime(value: Any, field: str) -> datetime:
     if not isinstance(value, str):
         raise NeighborhueInvalidResponse(f"{field} is not a string: {value!r}")
-    parsed = dt_util.parse_datetime(value)
+    try:
+        parsed = dt_util.parse_datetime(value)
+    except ValueError as err:
+        # dt_util.parse_datetime only guards ValueError around its ciso8601 fast
+        # path; the regex fallback ends in dt.datetime(**kws) / dt.timezone(offset),
+        # which raise a bare ValueError for well-formed-but-out-of-range components
+        # (month 13, day 30 in February, hour 25, a +99:00 offset, ...). That is
+        # not a NeighborhueError, so left uncaught it escapes both `except` clauses
+        # in async_get_neighborhood and defeats the coordinator's retain-on-failure
+        # policy entirely, and crashes the Store restore path via from_dict.
+        raise NeighborhueInvalidResponse(f"{field} is not a datetime: {value!r}") from err
     if parsed is None:
         raise NeighborhueInvalidResponse(f"{field} is not a datetime: {value!r}")
     if parsed.tzinfo is None:
@@ -75,6 +112,10 @@ def _require_datetime(value: Any, field: str) -> datetime:
         # silently shift the rotation by up to 14 hours on a real install.
         raise NeighborhueInvalidResponse(f"{field} has no timezone: {value!r}")
     return dt_util.as_utc(parsed)
+
+
+RGB_BOUNDS: Final = ((0, 255), (0, 255), (0, 255))
+HSL_BOUNDS: Final = ((0, 360), (0, 100), (0, 100))
 
 
 @dataclass(frozen=True)
@@ -125,8 +166,8 @@ class Neighborhood:
             timezone=timezone,
             rotation_hour=_require_int(data.get("rotation_hour"), "rotation_hour"),
             hex=hex_value.upper(),
-            rgb=_require_triple(color.get("rgb"), "color.rgb"),
-            hsl=_require_triple(color.get("hsl"), "color.hsl"),
+            rgb=_require_triple(color.get("rgb"), "color.rgb", RGB_BOUNDS),
+            hsl=_require_triple(color.get("hsl"), "color.hsl", HSL_BOUNDS),
             color_name=_optional_str(color.get("name"), "color.name"),
             palette=_optional_str(data.get("palette"), "palette"),
             rotated_at=_require_datetime(data.get("rotated_at"), "rotated_at"),
@@ -166,8 +207,8 @@ class Neighborhood:
             timezone=timezone,
             rotation_hour=_require_int(data.get("rotation_hour"), "rotation_hour"),
             hex=hex_value.upper(),
-            rgb=_require_triple(data.get("rgb"), "rgb"),
-            hsl=_require_triple(data.get("hsl"), "hsl"),
+            rgb=_require_triple(data.get("rgb"), "rgb", RGB_BOUNDS),
+            hsl=_require_triple(data.get("hsl"), "hsl", HSL_BOUNDS),
             color_name=_optional_str(data.get("color_name"), "color_name"),
             palette=_optional_str(data.get("palette"), "palette"),
             rotated_at=_require_datetime(data.get("rotated_at"), "rotated_at"),

@@ -243,11 +243,15 @@ async def test_timeout_is_wrapped(
         lambda p: p.update(next_rotation_at="not-a-date"),
         lambda p: p.update(rotated_at="2026-07-15T12:00:00"),
         lambda p: p.pop("seconds_until_rotation"),
+        lambda p: p.update(next_rotation_at="2026-02-30T12:00:00Z"),
+        lambda p: p["color"].update(rgb=[999, -5, 100000]),
+        lambda p: p["color"].update(hsl=[999, -5, 100000]),
     ],
     ids=[
         "no-color", "null-color", "bad-hex", "short-rgb", "non-int-rgb",
         "null-hsl", "non-int-day-index", "bad-datetime", "naive-datetime",
-        "no-seconds",
+        "no-seconds", "out-of-range-datetime", "out-of-range-rgb",
+        "out-of-range-hsl",
     ],
 )
 async def test_malformed_payloads_are_rejected(
@@ -300,3 +304,65 @@ async def test_storage_roundtrip_preserves_types(
     aioclient_mock.get(URL, json=PAYLOAD)
     n = (await make_client(hass).async_get_neighborhood(UUID)).neighborhood
     assert Neighborhood.from_dict(n.as_dict()) == n
+
+
+async def test_from_dict_normalises_a_denormalised_document(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A round-trip through already-normalised data cannot prove from_dict normalises.
+
+    `as_dict()` only ever emits already-normalised values (uppercase hex,
+    `list[int]` rgb/hsl), so deleting `.upper()` from `from_dict`, or replacing
+    `_require_triple(...)` with a raw `data.get(...)`, leaves
+    `test_storage_roundtrip_preserves_types` green. Feed `from_dict` a document
+    that is NOT already normalised — a lowercase hex, a tuple instead of a
+    list, and whole-number floats standing in for ints, as a stored document
+    that round-tripped through a lossy serialiser might contain — and assert
+    the output is normalised.
+    """
+    from custom_components.neighborhue.api import Neighborhood
+
+    aioclient_mock.get(URL, json=PAYLOAD)
+    n = (await make_client(hass).async_get_neighborhood(UUID)).neighborhood
+
+    denormalised = {
+        **n.as_dict(),
+        "hex": "#e4572e",
+        "rgb": [228.0, 87.0, 46],
+        "hsl": (14, 78, 54),
+    }
+    rebuilt = Neighborhood.from_dict(denormalised)
+
+    assert rebuilt.hex == "#E4572E"
+    assert rebuilt.rgb == [228, 87, 46]
+    assert isinstance(rebuilt.rgb, list) and all(isinstance(v, int) for v in rebuilt.rgb)
+    assert rebuilt.hsl == [14, 78, 54]
+    assert isinstance(rebuilt.hsl, list) and all(isinstance(v, int) for v in rebuilt.hsl)
+
+
+async def test_redirect_off_host_is_rejected(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A redirect to a different host must be rejected even with a valid 200 body.
+
+    `aioclient_mock.match_request` requires the registered URL's host to equal
+    the actual request's host, so a genuine cross-host redirect cannot be
+    expressed by simply registering a second URL — it would never be selected.
+    A `side_effect` can still hand back a response object whose `.url` reports
+    an off-host location, which is exactly (and the only) attribute
+    `async_get_neighborhood` inspects to detect a redirect that landed
+    somewhere other than the configured base_url's host.
+    """
+    from pytest_homeassistant_custom_component.test_util.aiohttp import (
+        AiohttpClientMockResponse,
+    )
+    from yarl import URL as YarlURL
+
+    async def redirected(method, url, data):
+        response = AiohttpClientMockResponse(method=method, url=url, status=200, json=PAYLOAD)
+        response._url = YarlURL(f"https://evil.example.com/v1/neighborhoods/{UUID}")
+        return response
+
+    aioclient_mock.get(URL, side_effect=redirected)
+    with pytest.raises(NeighborhueConnectionError, match="redirected off-host"):
+        await make_client(hass).async_get_neighborhood(UUID)
