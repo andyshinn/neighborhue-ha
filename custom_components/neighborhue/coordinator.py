@@ -129,6 +129,15 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
 
     def _handle_failure(self, err: Exception) -> Neighborhood:
         """Retain the held payload, or raise if we have never succeeded."""
+        if not isinstance(err, NeighborhoodNotFound):
+            # The 404 threshold requires CONSECUTIVE confirmed 404s (spec
+            # §7.2). Any other failure interleaved between them — a 500, a
+            # transport error — breaks the run exactly like a success does,
+            # so a partially-deployed backend flapping between 404 and 500
+            # can never accumulate toward the threshold.
+            self._not_found_count = 0
+            self._not_found_since = None
+
         self.consecutive_failures += 1
         self.last_error = repr(err)
 

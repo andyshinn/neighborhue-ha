@@ -134,13 +134,21 @@ async def test_last_http_ok_does_not_advance_on_failure(
 
 
 async def test_304_keeps_data_and_advances_http_ok(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
 ) -> None:
+    """`last_http_ok` must genuinely advance on a 304, not merely fail to regress.
+
+    A plain `>=` is satisfied by "unchanged", so the clock is ticked between the
+    two refreshes and the assertion is strict `>`. `last_http_ok` drives the
+    last_updated sensor and the stale binary sensor, so a neighbourhood that is
+    legitimately served 304 all day must not look stale.
+    """
     aioclient_mock.get(URL, json=make_payload(), headers={"ETag": 'W/"a"'})
     coordinator = build(hass)
     await coordinator.async_refresh()
     first = coordinator.last_http_ok
 
+    freezer.tick(timedelta(minutes=5))
     aioclient_mock.clear_requests()
     aioclient_mock.get(URL, status=304, text="", headers={"ETag": 'W/"a"'})
     await coordinator.async_refresh()
@@ -148,7 +156,7 @@ async def test_304_keeps_data_and_advances_http_ok(
     assert coordinator.last_update_success is True
     assert coordinator.data.hex == "#E4572E"
     assert coordinator.serving_retained is False
-    assert coordinator.last_http_ok >= first
+    assert coordinator.last_http_ok > first
 
 
 async def test_304_without_retained_payload_is_a_failure(
@@ -173,6 +181,28 @@ async def test_if_none_match_only_sent_with_retained_payload(
 
     await coordinator.async_refresh()
     assert aioclient_mock.mock_calls[-1][3]["If-None-Match"] == 'W/"a"'
+
+
+async def test_if_none_match_withheld_when_no_retained_payload(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """The `and self._retained` half of the etag gate must be load-bearing.
+
+    `test_if_none_match_only_sent_with_retained_payload` never exercises this
+    half: its "no ETag" assertion happens when `self._etag` is also None, so
+    mutating the guard to plain `etag = self._etag` still leaves that test
+    green. This matters starting Task 5: a Store restore that keeps a
+    validator while the age gate discards the payload must not send
+    If-None-Match — that would earn a 304 with nothing to return, which is the
+    "304 with no retained payload" failure path, on every single poll.
+    """
+    aioclient_mock.get(URL, json=make_payload())
+    coordinator = build(hass)
+    coordinator._etag = 'W/"stale"'  # simulate a restored etag with no payload held
+
+    await coordinator.async_refresh()
+
+    assert "If-None-Match" not in aioclient_mock.mock_calls[-1][3]
 
 
 async def test_transient_404_retains_and_does_not_blank_entities(
@@ -267,6 +297,40 @@ async def test_success_resets_the_404_counter(
     assert coordinator.last_update_success is True
 
 
+async def test_404_count_requires_consecutive_confirmations(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    """The threshold counts CONSECUTIVE confirmed 404s, not cumulative ones (spec §7.2).
+
+    A 500 interleaved between two 404s must break the run, exactly like a
+    success does — otherwise a partially-deployed backend flapping between 404
+    and 500 could accumulate to the threshold and blank every entity without
+    ever producing three confirmed 404s in a row.
+    """
+    aioclient_mock.get(URL, json=make_payload())
+    coordinator = build(hass)
+    await coordinator.async_refresh()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=404, json={"error": "neighborhood_not_found"})
+    await coordinator.async_refresh()
+    await coordinator.async_refresh()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=500, text="boom")
+    await coordinator.async_refresh()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=404, json={"error": "neighborhood_not_found"})
+    freezer.tick(timedelta(hours=1, minutes=1))
+    await coordinator.async_refresh()
+
+    # Four confirmed 404s total, but the 500 broke the run, so only one
+    # consecutive 404 has been seen since — nowhere near the threshold.
+    assert coordinator.last_update_success is True
+    assert coordinator.data.hex == "#E4572E"
+
+
 async def test_first_failure_logs_warning_then_debug(
     hass: HomeAssistant,
     aioclient_mock: AiohttpClientMocker,
@@ -288,3 +352,77 @@ async def test_first_failure_logs_warning_then_debug(
         await coordinator.async_refresh()
         await coordinator.async_refresh()
         assert not caplog.records
+
+
+async def test_recovery_resets_failure_state_and_logs_once(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Failure -> success must fully reset the failure state, not just the colour.
+
+    Neutering `_note_http_ok` down to only `last_http_ok = utcnow()` leaves the
+    rest of the suite green, because no other test ever does failure -> success.
+    The mutant with teeth: if `first_failure_at` survives a recovery, the first
+    failure of every SUBSEQUENT run logs DEBUG instead of WARNING, and
+    retention silently stops looking like a problem in the log.
+    """
+    aioclient_mock.get(URL, json=make_payload())
+    coordinator = build(hass)
+    await coordinator.async_refresh()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=500, text="boom")
+    await coordinator.async_refresh()
+    await coordinator.async_refresh()
+    assert coordinator.serving_retained is True  # sanity: genuinely retaining first
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, json=make_payload())
+
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        await coordinator.async_refresh()
+
+    assert coordinator.consecutive_failures == 0
+    assert coordinator.first_failure_at is None
+    assert coordinator.last_error is None
+    assert coordinator.serving_retained is False
+
+    info_records = [r for r in caplog.records if r.levelname == "INFO"]
+    assert len(info_records) == 1
+    assert "recovered" in info_records[0].message
+
+
+async def test_failure_after_recovery_logs_warning_again(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A second run's first failure must log WARNING, not DEBUG.
+
+    This only fails if `first_failure_at` (or `consecutive_failures`) is not
+    cleared on recovery — otherwise the coordinator "remembers" the earlier run
+    forever and every future failure looks like a continuation, at DEBUG.
+    """
+    aioclient_mock.get(URL, json=make_payload())
+    coordinator = build(hass)
+    await coordinator.async_refresh()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=500, text="boom")
+    await coordinator.async_refresh()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, json=make_payload())
+    await coordinator.async_refresh()
+    assert coordinator.first_failure_at is None  # recovered
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=500, text="boom")
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        await coordinator.async_refresh()
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelname == "WARNING"
