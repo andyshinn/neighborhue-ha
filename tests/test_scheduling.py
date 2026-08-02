@@ -7,6 +7,8 @@ from datetime import timedelta
 from custom_components.neighborhue.const import (
     BACKOFF_GIVE_UP_AFTER,
     MIN_UPDATE_INTERVAL,
+    ROTATION_OFFSET_MIN,
+    ROTATION_OFFSET_SPAN,
     ROTATION_RETRY_MAX_ATTEMPTS,
 )
 from homeassistant.core import HomeAssistant
@@ -24,11 +26,28 @@ from tests.test_coordinator import SAFETY, build
 
 
 async def test_offset_is_deterministic_and_in_range(hass: HomeAssistant) -> None:
-    """A stable per-day offset keeps recorder history aligned across days."""
-    first = build(hass).rotation_offset
-    second = build(hass).rotation_offset
-    assert first == second
-    assert 5 <= first <= 25
+    """A stable per-day offset keeps recorder history aligned across days.
+
+    Asserting only against the fixture UUID with hardcoded bounds (5, 25) is
+    silent to `ROTATION_OFFSET_MIN + (...)` mutated to `0 + (...)`: the fixture
+    UUID's hex happens to give `% ROTATION_OFFSET_SPAN == 6`, which still
+    satisfies `5 <= offset <= 25` even with the MIN floor dropped entirely.
+    Looping over several ids -- including the all-zero UUID, which pins
+    `int(hex, 16) % ROTATION_OFFSET_SPAN == 0` and so is the one id that
+    actually exercises the MIN floor -- and asserting against the constants
+    closes that gap.
+    """
+    ids = [
+        UUID,
+        "00000000-0000-0000-0000-000000000000",
+        "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        "11111111-1111-1111-1111-111111111111",
+    ]
+    for neighborhood_id in ids:
+        first = build(hass, neighborhood_id).rotation_offset
+        second = build(hass, neighborhood_id).rotation_offset
+        assert first == second
+        assert ROTATION_OFFSET_MIN <= first <= ROTATION_OFFSET_MIN + ROTATION_OFFSET_SPAN - 1
 
 
 async def test_far_rotation_clamps_to_the_safety_interval(
@@ -207,6 +226,42 @@ async def test_backoff_ladder_is_jittered_and_capped(
     assert len({seen[5], seen[6], seen[7]}) > 1
 
 
+async def test_jitter_applies_from_the_first_backoff_step(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Jitter must apply per-call, including the very first backoff step.
+
+    `test_backoff_ladder_is_jittered_and_capped`'s uniqueness check samples
+    only indices 5-7, all the same capped (1800 s) rung -- it proves jitter
+    exists SOMEWHERE, not that every step applies it independently. These are
+    all silent against it: jitter applied only when
+    `index == len(BACKOFF_LADDER) - 1`; the first step
+    (`consecutive_failures == 1`) left unjittered; and an asymmetric range
+    like `uniform(0.99, 1.01)` or `uniform(1.0, 1.5)` (no downward jitter).
+    Building independent coordinators and comparing each one's FIRST backoff
+    kills all of these: if the first step were unjittered, or jittered from a
+    near-zero-width or one-sided range, independent draws would collapse to
+    (at most) one or two distinct values with overwhelming probability.
+
+    30 draws, not 6: the first rung (30 s) equals MIN_UPDATE_INTERVAL exactly,
+    so `max(MIN_UPDATE_INTERVAL, 30 * uniform(0.5, 1.5))` floors roughly HALF
+    of all draws (every multiplier <= 1.0) to precisely 30.0 -- that is the
+    floor working as intended, not a bug. With only 6 draws, the ~1.6%
+    (0.5**6) chance that all 6 land in the floored half is a real, observed
+    source of flakiness. At 30 draws the same coincidence is ~(0.5**30), i.e.
+    negligible, while still failing hard if jitter (the upper, unfloored half
+    of the range) were removed entirely.
+    """
+    aioclient_mock.get(URL, status=500, text="boom")
+    firsts = set()
+    for _ in range(30):
+        c = build(hass)
+        await c.async_refresh()  # _schedule_backoff runs before the raise
+        assert c.consecutive_failures == 1
+        firsts.add(c.update_interval.total_seconds())
+    assert len(firsts) > 1
+
+
 async def test_recovery_restores_rotation_scheduling(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
@@ -339,7 +394,12 @@ async def test_stale_colour_day_gives_up_after_max_attempts(
     from _is_stale_colour_day leaves every brief test green -- none of them
     retries past the ladder's own length. After ROTATION_RETRY_MAX_ATTEMPTS
     confirmations of the same colour-day, the payload must be accepted anyway
-    (spec §7.1: "... capped at 15 min, max 10 attempts").
+    and scheduling must fall through to the safety interval (spec §7.1: "...
+    capped at 15 min, max 10 attempts [...] falls through to the safety
+    interval") -- not merely floor at MIN_UPDATE_INTERVAL via the normal
+    formula, which would restart the ladder on the very next refresh and cycle
+    forever. Also confirms the give-up is sticky (steady state, not a one-off)
+    and that no-cache stops being sent once given up.
     """
     aioclient_mock.get(URL, json=make_payload(30, day_index=9692))
     coordinator = build(hass)
@@ -353,8 +413,20 @@ async def test_stale_colour_day_gives_up_after_max_attempts(
         await coordinator.async_refresh()
     assert coordinator.data.seconds_until_rotation == 30  # still withheld
 
+    # This refresh's OWN outgoing request still carries no-cache: headers are
+    # built from state as of the START of the call (retries=10, not yet given
+    # up), and the give-up decision is only made once the response is in. The
+    # no-cache-off effect is only observable starting with the NEXT request.
     await coordinator.async_refresh()
     assert coordinator.data.seconds_until_rotation == -60  # given up, committed
+    assert coordinator.update_interval == SAFETY
+
+    # Steady state: further same-day refreshes must not restart the ladder,
+    # and must not carry no-cache.
+    for _ in range(5):
+        await coordinator.async_refresh()
+        assert coordinator.update_interval == SAFETY
+        assert "Cache-Control" not in aioclient_mock.mock_calls[-1][3]
 
 
 async def test_304_stale_colour_day_gives_up_after_max_attempts(
@@ -366,8 +438,11 @@ async def test_304_stale_colour_day_gives_up_after_max_attempts(
     the NotModified branch leaves every brief test green -- none of them sends
     more than one post-rotation 304. Past the cap, a stuck shared cache that
     keeps validating the same pre-rotation ETag must stop being rearmed on the
-    short ladder and fall back to the normal (safety-interval-bounded)
-    schedule.
+    short ladder and fall through to the safety interval (spec §7.1) -- NOT to
+    the normal per-rotation formula computed from the stale, never-decremented
+    retained seconds_until_rotation, which would produce a short interval and
+    then immediately re-detect staleness, restarting the ladder forever. The
+    give-up must also be sticky (steady state) and turn no-cache back off.
     """
     aioclient_mock.get(URL, json=make_payload(30), headers={"ETag": 'W/"a"'})
     coordinator = build(hass)
@@ -379,14 +454,77 @@ async def test_304_stale_colour_day_gives_up_after_max_attempts(
 
     for _ in range(ROTATION_RETRY_MAX_ATTEMPTS):
         await coordinator.async_refresh()
-    assert coordinator.update_interval == timedelta(seconds=300)  # still on the ladder
+    assert coordinator.update_interval == timedelta(seconds=900)  # still on the ladder
+    assert aioclient_mock.mock_calls[-1][3]["Cache-Control"] == "no-cache"
 
+    # As above: this call's own outgoing request still carries no-cache
+    # (built from pre-call state); the no-cache-off effect starts with the
+    # NEXT request.
     await coordinator.async_refresh()
-    # Given up: reschedules from the stale retained seconds_until_rotation (30s,
-    # captured before the rotation) via the normal formula, not the ladder.
+    assert coordinator.update_interval == SAFETY  # given up
+
+    # Steady state: further post-rotation 304s must not restart the ladder,
+    # and must not carry no-cache.
+    for _ in range(5):
+        await coordinator.async_refresh()
+        assert coordinator.update_interval == SAFETY
+        assert "Cache-Control" not in aioclient_mock.mock_calls[-1][3]
+
+
+async def test_new_day_after_give_up_resumes_rotation_scheduling(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    """Giving up on one stale colour-day must not poison scheduling forever.
+
+    `_rotation_gave_up` is only supposed to clear when a commit brings a
+    genuinely new day_index. Neither give-up test above ever exercises that
+    clearing -- both stay on the SAME stale day for their whole steady-state
+    loop, so a mutant that never clears the flag (or clears it unconditionally
+    every commit, which would just mask the intended stickiness) is silent
+    against them. This drives the ladder to exhaustion, confirms the pinned
+    safety-interval steady state, and then lets a genuinely new day arrive:
+    only then should normal rotation-anchored scheduling resume, landing on
+    the new day's own seconds_until_rotation rather than staying pinned to
+    SAFETY.
+    """
+    aioclient_mock.get(URL, json=make_payload(30, day_index=9692))
+    coordinator = build(hass)
+    await coordinator.async_refresh()
+
+    freezer.tick(timedelta(seconds=90))
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, json=make_payload(-60, day_index=9692))
+    for _ in range(ROTATION_RETRY_MAX_ATTEMPTS + 1):
+        await coordinator.async_refresh()
+    assert coordinator.update_interval == SAFETY  # given up
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, json=make_payload(2 * 3600, day_index=9693))
+    await coordinator.async_refresh()
+
+    assert coordinator.data.day_index == 9693
     assert coordinator.update_interval == timedelta(
-        seconds=30 + coordinator.rotation_offset
+        seconds=2 * 3600 + coordinator.rotation_offset
     )
+
+
+async def test_backoff_floor_applies_even_with_full_jitter(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """MIN_UPDATE_INTERVAL is a floor on ANY computed update_interval (const.py).
+
+    The first backoff rung is 30 s, exactly MIN_UPDATE_INTERVAL, and full
+    jitter is uniform(0.5, 1.5) -- so `30 * uniform(0.5, 1.5)` can legitimately
+    draw as low as ~15 s without the floor. 30 independent coordinators make it
+    all but certain at least one draw would violate the floor if it were
+    missing (each draw is independently < 30 with probability ~0.5).
+    """
+    aioclient_mock.get(URL, status=500, text="boom")
+    for _ in range(30):
+        c = build(hass)
+        await c.async_refresh()
+        assert c.consecutive_failures == 1
+        assert c.update_interval >= MIN_UPDATE_INTERVAL
 
 
 async def test_backoff_gives_up_to_the_safety_interval_after_two_hours(

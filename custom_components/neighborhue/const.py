@@ -28,7 +28,8 @@ ROTATION_OFFSET_SPAN: Final = 21
 
 # Retry ladder used when a rotation-anchored fetch returns a stale colour-day
 # (routine: upstream serves stale-while-revalidate=60 on top of max-age=60).
-ROTATION_RETRY_LADDER: Final = (30, 60, 120, 300)
+# Spec §7.1: "capped at 15 min, max 10 attempts".
+ROTATION_RETRY_LADDER: Final = (30, 60, 120, 300, 900)
 ROTATION_RETRY_MAX_ATTEMPTS: Final = 10
 
 # Backoff ladder for failed fetches, in seconds. Each step gets full jitter.

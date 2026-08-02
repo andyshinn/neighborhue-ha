@@ -22,11 +22,11 @@ from tests.test_api import BASE, URL, UUID, make_payload
 SAFETY = timedelta(hours=6)
 
 
-def build(hass: HomeAssistant) -> NeighborhueCoordinator:
-    entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, data={})
+def build(hass: HomeAssistant, neighborhood_id: str = UUID) -> NeighborhueCoordinator:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=neighborhood_id, data={})
     entry.add_to_hass(hass)
     client = NeighborhueClient(async_get_clientsession(hass), BASE, "neighborhue-ha/test")
-    return NeighborhueCoordinator(hass, entry, client, UUID, SAFETY)
+    return NeighborhueCoordinator(hass, entry, client, neighborhood_id, SAFETY)
 
 
 async def test_first_success_populates_data(

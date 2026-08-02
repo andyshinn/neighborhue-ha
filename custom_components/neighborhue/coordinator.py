@@ -74,6 +74,12 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
             int(neighborhood_id.replace("-", ""), 16) % ROTATION_OFFSET_SPAN
         )
         self._rotation_retries = 0
+        # Sticky: set once the retry ladder is exhausted for a given
+        # colour-day, so we stop sending Cache-Control: no-cache and stop
+        # re-entering the ladder every safety interval for the SAME stale
+        # colour-day. Only clears when a commit brings a genuinely new
+        # day_index (see the Fetched branch in _async_update_data).
+        self._rotation_gave_up = False
 
         self._etag: str | None = None
         self._retained: Neighborhood | None = None
@@ -104,7 +110,9 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
 
         try:
             result = await self._client.async_get_neighborhood(
-                self.neighborhood_id, etag=etag, no_cache=self._rotation_retries > 0
+                self.neighborhood_id,
+                etag=etag,
+                no_cache=self._rotation_retries > 0 and not self._rotation_gave_up,
             )
         except NeighborhoodNotFound as err:
             return self._handle_not_found(err)
@@ -130,14 +138,26 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
             # seconds_until_rotation is the count captured BEFORE the rotation
             # and is never decremented, so rescheduling from it here would defer
             # the next poll by that whole interval again and miss the change.
-            if (
-                dt_util.utcnow() >= self._retained.next_rotation_at
-                and self._rotation_retries < ROTATION_RETRY_MAX_ATTEMPTS
-            ):
+            past_rotation = dt_util.utcnow() >= self._retained.next_rotation_at
+            if self._rotation_gave_up:
+                # Already gave up waiting for this colour-day to turn over via
+                # a 304. Stay quiet at the safety interval; only a 200 with a
+                # genuinely new day_index (the Fetched branch below) can clear
+                # this and resume rotation-anchored scheduling.
+                self.update_interval = self._safety_interval
+            elif not past_rotation:
+                self._schedule_from(self._retained)
+            elif self._rotation_retries < ROTATION_RETRY_MAX_ATTEMPTS:
                 self._rotation_retries += 1
                 self._schedule_rotation_retry()
             else:
-                self._schedule_from(self._retained)
+                # Cap reached: the edge keeps revalidating the same
+                # pre-rotation ETag. Stop hammering it with no-cache and fall
+                # through to the safety interval (spec §7.1) rather than
+                # looping the ladder forever every safety interval.
+                self._rotation_gave_up = True
+                self._rotation_retries = 0
+                self.update_interval = self._safety_interval
             return self._retained
 
         assert isinstance(result, Fetched)
@@ -145,20 +165,36 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         self._note_http_ok()
         fresh = result.neighborhood
 
-        if self._is_stale_colour_day(fresh):
-            # The edge is still serving the previous colour-day (upstream sets
-            # max-age=60 with stale-while-revalidate=60, so a body up to 120 s
-            # old is legitimate). Committing this would emit an attribute-only
-            # state change, which a bare `platform: state` trigger fires on.
-            self._rotation_retries += 1
-            self._schedule_rotation_retry()
-            assert self._retained is not None
-            return self._retained
+        if self._is_stale_colour_day(fresh) and not self._rotation_gave_up:
+            if self._rotation_retries < ROTATION_RETRY_MAX_ATTEMPTS:
+                # The edge is still serving the previous colour-day (upstream
+                # sets max-age=60 with stale-while-revalidate=60, so a body up
+                # to 120 s old is legitimate). Committing this would emit an
+                # attribute-only state change, which a bare `platform: state`
+                # trigger fires on.
+                self._rotation_retries += 1
+                self._schedule_rotation_retry()
+                assert self._retained is not None
+                return self._retained
+            # Cap reached: give up on THIS colour-day rather than restarting
+            # the ladder every safety interval forever (spec §7.1 "falls
+            # through to the safety interval"). Still accept whatever we're
+            # served below; only the schedule and the no-cache header change.
+            self._rotation_gave_up = True
+
+        is_new_day = self._retained is None or fresh.day_index != self._retained.day_index
+        if is_new_day:
+            # A genuinely new day_index is the only thing that lets us stop
+            # giving up and resume rotation-anchored scheduling.
+            self._rotation_gave_up = False
 
         self._rotation_retries = 0
         self._retained = fresh
         self.retained_source = "network"
-        self._schedule_from(fresh)
+        if self._rotation_gave_up:
+            self.update_interval = self._safety_interval
+        else:
+            self._schedule_from(fresh)
         return fresh
 
     def _note_http_ok(self) -> None:
@@ -235,7 +271,15 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         return self._handle_failure(err)
 
     def _is_stale_colour_day(self, fresh: Neighborhood) -> bool:
-        """True when we are past the rotation but got the previous colour-day."""
+        """True when `fresh` looks like a cached echo of the retained payload.
+
+        Byte-identical day_index AND hex, at or after the rotation instant.
+        The ROTATION_RETRY_MAX_ATTEMPTS cap is NOT checked here — the caller
+        needs to distinguish "still within the ladder" from "cap just
+        reached" to drive the give-up transition, so it re-tests
+        `self._rotation_retries` itself instead of asking this method to
+        swallow that distinction.
+        """
         if self._retained is None:
             return False
         if fresh.day_index != self._retained.day_index:
@@ -244,8 +288,6 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
             # Same colour-day, different colour: a mid-day palette change, not a
             # cache echo. Task 9 must be allowed to announce it — a cache echo
             # is byte-identical by definition.
-            return False
-        if self._rotation_retries >= ROTATION_RETRY_MAX_ATTEMPTS:
             return False
         return dt_util.utcnow() >= self._retained.next_rotation_at
 
@@ -288,4 +330,10 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
             return
         index = min(self.consecutive_failures - 1, len(BACKOFF_LADDER) - 1)
         base = BACKOFF_LADDER[index]
-        self.update_interval = timedelta(seconds=base * random.uniform(0.5, 1.5))
+        # MIN_UPDATE_INTERVAL is documented in const.py as a floor on ANY
+        # computed update_interval: 30 * uniform(0.5, 1.5) can otherwise
+        # produce as little as 15 s, hammering a service that is already sick.
+        self.update_interval = max(
+            MIN_UPDATE_INTERVAL,
+            timedelta(seconds=base * random.uniform(0.5, 1.5)),
+        )
