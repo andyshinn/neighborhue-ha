@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 from datetime import datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
@@ -18,7 +19,19 @@ from .api import (
     NeighborhueInvalidResponse,
     NotModified,
 )
-from .const import DOMAIN, LOGGER, NOT_FOUND_MIN_SPAN, NOT_FOUND_THRESHOLD
+from .const import (
+    BACKOFF_GIVE_UP_AFTER,
+    BACKOFF_LADDER,
+    DOMAIN,
+    LOGGER,
+    MIN_UPDATE_INTERVAL,
+    NOT_FOUND_MIN_SPAN,
+    NOT_FOUND_THRESHOLD,
+    ROTATION_OFFSET_MIN,
+    ROTATION_OFFSET_SPAN,
+    ROTATION_RETRY_LADDER,
+    ROTATION_RETRY_MAX_ATTEMPTS,
+)
 
 
 class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
@@ -54,6 +67,14 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         self._safety_interval = safety_interval
         self.neighborhood_id = neighborhood_id
 
+        # Deterministic per-neighbourhood offset, so the daily state change
+        # lands at the same sub-minute mark every day while still spreading
+        # the herd across the id space. Never redrawn.
+        self.rotation_offset = ROTATION_OFFSET_MIN + (
+            int(neighborhood_id.replace("-", ""), 16) % ROTATION_OFFSET_SPAN
+        )
+        self._rotation_retries = 0
+
         self._etag: str | None = None
         self._retained: Neighborhood | None = None
 
@@ -83,7 +104,7 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
 
         try:
             result = await self._client.async_get_neighborhood(
-                self.neighborhood_id, etag=etag
+                self.neighborhood_id, etag=etag, no_cache=self._rotation_retries > 0
             )
         except NeighborhoodNotFound as err:
             return self._handle_not_found(err)
@@ -104,14 +125,41 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
                 )
             self._etag = result.etag or self._etag
             self._note_http_ok()
+            # A 304 at or after the rotation means the edge revalidated its
+            # pre-rotation entry against our ETag. self._retained's
+            # seconds_until_rotation is the count captured BEFORE the rotation
+            # and is never decremented, so rescheduling from it here would defer
+            # the next poll by that whole interval again and miss the change.
+            if (
+                dt_util.utcnow() >= self._retained.next_rotation_at
+                and self._rotation_retries < ROTATION_RETRY_MAX_ATTEMPTS
+            ):
+                self._rotation_retries += 1
+                self._schedule_rotation_retry()
+            else:
+                self._schedule_from(self._retained)
             return self._retained
 
         assert isinstance(result, Fetched)
         self._etag = result.etag
         self._note_http_ok()
-        self._retained = result.neighborhood
+        fresh = result.neighborhood
+
+        if self._is_stale_colour_day(fresh):
+            # The edge is still serving the previous colour-day (upstream sets
+            # max-age=60 with stale-while-revalidate=60, so a body up to 120 s
+            # old is legitimate). Committing this would emit an attribute-only
+            # state change, which a bare `platform: state` trigger fires on.
+            self._rotation_retries += 1
+            self._schedule_rotation_retry()
+            assert self._retained is not None
+            return self._retained
+
+        self._rotation_retries = 0
+        self._retained = fresh
         self.retained_source = "network"
-        return result.neighborhood
+        self._schedule_from(fresh)
+        return fresh
 
     def _note_http_ok(self) -> None:
         """Record that a 200 or 304 was actually served."""
@@ -156,6 +204,8 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
                 err,
             )
 
+        self._schedule_backoff()
+
         if self._retained is None:
             raise UpdateFailed(str(err)) from err
 
@@ -183,3 +233,59 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
             raise UpdateFailed("neighborhood_not_found") from err
 
         return self._handle_failure(err)
+
+    def _is_stale_colour_day(self, fresh: Neighborhood) -> bool:
+        """True when we are past the rotation but got the previous colour-day."""
+        if self._retained is None:
+            return False
+        if fresh.day_index != self._retained.day_index:
+            return False
+        if fresh.hex != self._retained.hex:
+            # Same colour-day, different colour: a mid-day palette change, not a
+            # cache echo. Task 9 must be allowed to announce it — a cache echo
+            # is byte-identical by definition.
+            return False
+        if self._rotation_retries >= ROTATION_RETRY_MAX_ATTEMPTS:
+            return False
+        return dt_util.utcnow() >= self._retained.next_rotation_at
+
+    def _schedule_from(self, neighborhood: Neighborhood) -> None:
+        """Point update_interval at the rotation, bounded by the safety net.
+
+        This is the whole scheduler. DataUpdateCoordinator._schedule_refresh
+        reads update_interval at call time from _async_refresh's finally block,
+        so assigning it here is picked up by the very next reschedule. It
+        converges: 20h -> 6h -> 6h -> 6h -> 2h -> lands on the rotation.
+
+        Anchored on seconds_until_rotation (relative) rather than
+        next_rotation_at (absolute, server clock), so host clock skew does not
+        become the dominant scheduling error.
+        """
+        target = timedelta(
+            seconds=neighborhood.seconds_until_rotation + self.rotation_offset
+        )
+        self.update_interval = max(
+            MIN_UPDATE_INTERVAL, min(self._safety_interval, target)
+        )
+
+    def _schedule_rotation_retry(self) -> None:
+        """Short bounded ladder to outlast a stale shared-cache entry."""
+        index = min(self._rotation_retries - 1, len(ROTATION_RETRY_LADDER) - 1)
+        self.update_interval = timedelta(seconds=ROTATION_RETRY_LADDER[index])
+
+    def _schedule_backoff(self) -> None:
+        """Jittered backoff. Jitter is mandatory, not cosmetic.
+
+        Every neighbourhood in a timezone rotates at the same wall-clock second,
+        so unjittered retries would arrive in synchronised waves precisely while
+        the service is recovering.
+        """
+        if (
+            self.first_failure_at is not None
+            and dt_util.utcnow() - self.first_failure_at >= BACKOFF_GIVE_UP_AFTER
+        ):
+            self.update_interval = self._safety_interval
+            return
+        index = min(self.consecutive_failures - 1, len(BACKOFF_LADDER) - 1)
+        base = BACKOFF_LADDER[index]
+        self.update_interval = timedelta(seconds=base * random.uniform(0.5, 1.5))
