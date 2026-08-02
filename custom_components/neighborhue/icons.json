@@ -1,0 +1,9 @@
+{
+  "entity": {
+    "sensor": {
+      "color": { "default": "mdi:palette" },
+      "next_rotation": { "default": "mdi:clock-outline" },
+      "last_updated": { "default": "mdi:cloud-check-outline" }
+    }
+  }
+}

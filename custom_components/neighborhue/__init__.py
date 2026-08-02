@@ -1,0 +1,77 @@
+"""The Neighborhue integration."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform, __version__ as HA_VERSION
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
+from homeassistant.loader import async_get_integration
+
+from .api import NeighborhueClient
+from .const import (
+    CONF_BASE_URL,
+    CONF_NEIGHBORHOOD_ID,
+    CONF_SAFETY_INTERVAL,
+    DEFAULT_BASE_URL,
+    DEFAULT_SAFETY_INTERVAL_MINUTES,
+    DOMAIN,
+    STORAGE_VERSION,
+)
+from .coordinator import NeighborhueCoordinator
+
+type NeighborhueConfigEntry = ConfigEntry[NeighborhueCoordinator]
+
+PLATFORMS: list[Platform] = [Platform.SENSOR]
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: NeighborhueConfigEntry) -> bool:
+    """Set up one neighbourhood."""
+    integration = await async_get_integration(hass, DOMAIN)
+    user_agent = f"neighborhue-ha/{integration.version} (HomeAssistant/{HA_VERSION})"
+
+    coordinator = NeighborhueCoordinator(
+        hass,
+        entry,
+        NeighborhueClient(
+            async_get_clientsession(hass),
+            entry.data.get(CONF_BASE_URL) or DEFAULT_BASE_URL,
+            user_agent,
+        ),
+        entry.data[CONF_NEIGHBORHOOD_ID],
+        timedelta(
+            minutes=entry.options.get(
+                CONF_SAFETY_INTERVAL, DEFAULT_SAFETY_INTERVAL_MINUTES
+            )
+        ),
+    )
+
+    await coordinator.async_config_entry_first_refresh()
+    entry.runtime_data = coordinator
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    return True
+
+
+async def async_unload_entry(
+    hass: HomeAssistant, entry: NeighborhueConfigEntry
+) -> bool:
+    """Unload one neighbourhood.
+
+    Store writes are immediate and change-gated, so there is nothing to flush
+    here. DataUpdateCoordinator registers async_shutdown via
+    config_entry.async_on_unload (we passed config_entry=entry), which only
+    cancels the scheduled refresh.
+    """
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete the persisted payload when the entry is removed.
+
+    Without this, every removed entry leaves an orphan .storage file, and
+    re-adding the same neighbourhood restores a pre-deletion colour.
+    """
+    await Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}").async_remove()

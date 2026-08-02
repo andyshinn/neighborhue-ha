@@ -110,6 +110,24 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         """The last payload we hold, if any."""
         return self._retained
 
+    @property
+    def device_name(self) -> str:
+        """Name override, else the upstream name, else a readable fallback.
+
+        This must reach DeviceInfo.name, not only the config entry title: it is
+        the device name that drives has_entity_name friendly names and
+        entity_id generation. A null upstream name is normal (the live demo
+        neighbourhood has one), so the fallback is a routine path.
+        """
+        override = ""
+        if self.config_entry is not None:
+            override = (self.config_entry.data.get("name") or "").strip()
+        if override:
+            return override
+        if self._retained is not None and self._retained.name:
+            return self._retained.name
+        return f"Neighborhue {self.neighborhood_id[:8]}"
+
     async def _async_setup(self) -> None:
         """Load the persisted payload before the first fetch.
 
