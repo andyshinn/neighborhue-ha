@@ -269,6 +269,12 @@ async def test_reconfigure_updates_name_and_title(
     )
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
+    # async_update_reload_and_abort fire-and-forget schedules a reload, which
+    # (now that __init__.py has a real async_setup_entry) builds a coordinator
+    # and schedules a refresh timer. Without draining it here, phcc's autouse
+    # verify_cleanup races that timer against teardown and fails intermittently
+    # under load.
+    await hass.async_block_till_done()
     assert entry.data["name"] == "Home Block"
     # The entry card must not keep showing the old title while the device renames.
     assert entry.title == "Home Block"
@@ -314,6 +320,9 @@ async def test_reconfigure_error_then_retry(
     )
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
+    # Drain the fire-and-forget reload's coordinator/timer setup; see the note
+    # in test_reconfigure_updates_name_and_title.
+    await hass.async_block_till_done()
 
 
 async def test_reconfigure_null_name_falls_back_to_a_readable_title(
@@ -341,6 +350,9 @@ async def test_reconfigure_null_name_falls_back_to_a_readable_title(
     )
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
+    # Drain the fire-and-forget reload's coordinator/timer setup; see the note
+    # in test_reconfigure_updates_name_and_title.
+    await hass.async_block_till_done()
     assert entry.title == f"Neighborhue {UUID[:8]}"
 
 
@@ -361,6 +373,9 @@ async def test_reconfigure_uppercase_uuid_is_normalised(
     )
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
+    # Drain the fire-and-forget reload's coordinator/timer setup; see the note
+    # in test_reconfigure_updates_name_and_title.
+    await hass.async_block_till_done()
     assert entry.data[CONF_NEIGHBORHOOD_ID] == UUID
     # No override was given, so the title must come from the upstream name
     # (make_payload()'s default "Sunset Hill"), not the id-derived fallback.
@@ -385,6 +400,9 @@ async def test_reconfigure_base_url_is_normalised_and_stored(
     )
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
+    # Drain the fire-and-forget reload's coordinator/timer setup; see the note
+    # in test_reconfigure_updates_name_and_title.
+    await hass.async_block_till_done()
     assert entry.data[CONF_BASE_URL] == BASE
 
 

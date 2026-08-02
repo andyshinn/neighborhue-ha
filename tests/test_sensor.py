@@ -15,6 +15,7 @@ from homeassistant.const import EVENT_STATE_CHANGED, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
+from homeassistant.util import slugify
 
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -304,6 +305,40 @@ async def test_device_name_override_reaches_device_info(
     device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, UUID)})
     assert device is not None
     assert device.name == "My Custom Name"
+
+
+async def test_device_name_falls_back_to_id_when_upstream_name_is_null(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """No override AND no upstream name is the NORMAL case, not an edge case —
+    the live demo neighbourhood has name: null. Two mutations (replacing the
+    fallback literal, and making only this specific branch return something
+    else) both survived the full suite before this test existed: nothing
+    previously drove a setup where BOTH override and retained().name are
+    absent. Because device_name feeds has_entity_name-derived entity_ids, a
+    silent regression here renames every entity for exactly these users.
+    """
+    aioclient_mock.get(URL, json=make_payload(name=None))
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=UUID,
+        entry_id="entry-null-name",
+        title="Irrelevant Title",
+        data={CONF_NEIGHBORHOOD_ID: UUID},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    expected_name = f"Neighborhue {UUID[:8]}"
+    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, UUID)})
+    assert device is not None
+    assert device.name == expected_name
+
+    slug = slugify(expected_name)
+    assert hass.states.get(f"sensor.{slug}_color") is not None
+    assert hass.states.get(f"sensor.{slug}_next_rotation") is not None
+    assert hass.states.get(f"sensor.{slug}_last_updated") is not None
 
 
 async def test_removing_the_entry_deletes_the_store(

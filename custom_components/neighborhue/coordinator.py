@@ -38,6 +38,18 @@ from .const import (
 )
 
 
+def storage_key(entry_id: str) -> str:
+    """The Store key for one config entry's persisted payload.
+
+    Shared by the coordinator (which owns the Store) and __init__.py's
+    async_remove_entry (which cannot reach the coordinator — runtime_data is
+    already gone by the time an entry is removed, so it re-derives the Store
+    directly). Keeping the derivation in one place means the two can never
+    drift apart and silently stop deleting the right file.
+    """
+    return f"{DOMAIN}.{entry_id}"
+
+
 class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
     """Fetch one neighbourhood, retaining the last good colour through failures.
 
@@ -89,7 +101,7 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         self._retained: Neighborhood | None = None
 
         self._store: Store[dict[str, Any]] = Store(
-            hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}"
+            hass, STORAGE_VERSION, storage_key(entry.entry_id)
         )
         self.last_event_hex: str | None = None
         self.last_event_day_index: int | None = None

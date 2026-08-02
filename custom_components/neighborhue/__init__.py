@@ -21,7 +21,7 @@ from .const import (
     DOMAIN,
     STORAGE_VERSION,
 )
-from .coordinator import NeighborhueCoordinator
+from .coordinator import NeighborhueCoordinator, storage_key
 
 type NeighborhueConfigEntry = ConfigEntry[NeighborhueCoordinator]
 
@@ -73,5 +73,11 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     Without this, every removed entry leaves an orphan .storage file, and
     re-adding the same neighbourhood restores a pre-deletion colour.
+
+    The coordinator (and its own async_remove_store()) is already gone by the
+    time this runs: runtime_data is cleared on unload, which always precedes
+    removal. Store is rebuilt directly, but the key comes from
+    coordinator.storage_key() rather than being re-derived inline, so this and
+    the coordinator's own Store construction cannot drift apart.
     """
-    await Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}").async_remove()
+    await Store(hass, STORAGE_VERSION, storage_key(entry.entry_id)).async_remove()
