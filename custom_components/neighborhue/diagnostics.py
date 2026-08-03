@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from homeassistant.components.diagnostics import async_redact_data
+from homeassistant.components.diagnostics import REDACTED, async_redact_data
 from homeassistant.core import HomeAssistant
 
 from . import NeighborhueConfigEntry
@@ -13,12 +13,38 @@ from .const import CONF_NEIGHBORHOOD_ID
 TO_REDACT = {CONF_NEIGHBORHOOD_ID, "name", "id"}
 
 
+def _scrub(value: str | None, *secrets: str | None) -> str | None:
+    """Redact any of `secrets` found as a SUBSTRING of `value`.
+
+    `async_redact_data` only matches dict KEYS -- it never looks inside a
+    string VALUE. That misses the UUID and name when they are embedded in a
+    larger free-form string rather than holding a field of their own. The one
+    field that happens to today: `last_error` is `repr()` of a raw exception,
+    and several of api.py's messages interpolate the request URL or the id
+    directly (e.g. "transport error fetching
+    https://.../v1/neighborhoods/<uuid>", "neighborhood <uuid> not found").
+    `last_error` is also the field most likely to appear in a "stuck colour"
+    bug report, since it is populated only once something is already wrong.
+
+    Substring replacement, not a wholesale swap to REDACTED: the surrounding
+    message ("transport error fetching ...") is itself useful for triage and
+    carries no identifying information on its own.
+    """
+    if value is None:
+        return None
+    for secret in secrets:
+        if secret:
+            value = value.replace(secret, REDACTED)
+    return value
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: NeighborhueConfigEntry
 ) -> dict[str, Any]:
     """Return diagnostics for a config entry."""
     coordinator = entry.runtime_data
     payload = coordinator.retained.as_dict() if coordinator.retained else None
+    secrets = (coordinator.neighborhood_id, entry.data.get("name"))
 
     clock_skew: int | None = None
     if (data := coordinator.retained) is not None and coordinator.last_http_ok:
@@ -50,10 +76,14 @@ async def async_get_config_entry_diagnostics(
                 if coordinator.first_failure_at
                 else None
             ),
-            "last_error": coordinator.last_error,
+            "last_error": _scrub(coordinator.last_error, *secrets),
             "serving_retained": coordinator.serving_retained,
             "retained_source": coordinator.retained_source,
-            "last_etag": coordinator.last_etag,
+            # Defensive, not confirmed-necessary: this integration's own
+            # ETags are opaque server tokens, but nothing stops an upstream
+            # from building one out of the resource id (e.g. W/"<uuid>-v3"),
+            # and scrubbing costs nothing when the secret isn't present.
+            "last_etag": _scrub(coordinator.last_etag, *secrets),
             "rotation_offset_seconds": coordinator.rotation_offset,
             "effective_update_interval": (
                 coordinator.update_interval.total_seconds()

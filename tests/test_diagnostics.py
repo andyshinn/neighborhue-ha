@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+from aiohttp import ClientError
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
@@ -87,6 +88,75 @@ async def test_diagnostics_redacts_identifying_fields(
             "last_http_ok", "clock_skew_seconds", "rotated_at", "next_rotation_at"
         )
     )
+
+
+async def test_diagnostics_scrubs_the_uuid_from_last_error_during_a_failure(
+    hass: HomeAssistant,
+    hass_client: ClientSessionGenerator,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """last_error carries the UUID verbatim on a transport error, and this is
+    exactly the report a "stuck colour" bug gets filed over.
+
+    `async_redact_data` (used for `entry.data` and `payload` above) only
+    matches dict KEYS -- it cannot see a UUID embedded inside a STRING value.
+    `coordinator.last_error` is `repr()` of a raw exception, and
+    api.py's `NeighborhueConnectionError(f"transport error fetching {url}")`
+    interpolates the full request URL, UUID included, so without a scrub this
+    is the one place the UUID survives every OTHER redaction in this file.
+
+    This is also the only test in the module that drives the coordinator into
+    an actual failure: `consecutive_failures`, `serving_retained`,
+    `first_failure_at`, and `last_error` are all `0`/`False`/`None` on every
+    other test's happy path, so a diagnostics.py that hardcoded those four
+    "everything is fine" values would pass every other test in this file.
+    """
+    aioclient_mock.get(URL, side_effect=_fresh_payload)
+    entry = await setup_integration(hass, aioclient_mock)
+    coordinator = entry.runtime_data
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, exc=ClientError("boom"))
+    await coordinator.async_refresh()
+    assert coordinator.serving_retained is True  # sanity: the failure landed
+    assert UUID in coordinator.last_error  # sanity: the leak exists pre-scrub
+
+    result = await get_diagnostics_for_config_entry(hass, hass_client, entry)
+
+    dumped = str(result)
+    assert UUID not in dumped
+    assert "Sunset Hill" not in dumped
+    # The failure must actually be REPORTED, not merely not-crash: a
+    # diagnostics.py that always returned the happy-path values here would
+    # make every "stuck colour" report unactionable.
+    assert result["state"]["consecutive_failures"] == 1
+    assert result["state"]["serving_retained"] is True
+    assert result["state"]["first_failure_at"] is not None
+    assert result["state"]["last_error"] is not None
+    assert "transport error fetching" in result["state"]["last_error"]
+    assert "**REDACTED**" in result["state"]["last_error"]
+
+
+async def test_diagnostics_scrubs_the_uuid_from_last_etag_too(hass: HomeAssistant) -> None:
+    """Defensive extension of the last_error fix, pinned with its own test.
+
+    This integration's own ETags are opaque server tokens today, so this
+    scenario is hypothetical, not confirmed-reachable -- but nothing about
+    the ETag format is a contract, and scrubbing costs nothing when the
+    secret isn't present (see the other tests' `last_etag` assertions, which
+    pass an untouched opaque token straight through). If a future or
+    alternate backend ever builds one out of the resource id (e.g.
+    `W/"<uuid>-v3"`), it must not bypass every other redaction in this file.
+    """
+    coordinator = build(hass, neighborhood_id=UUID)
+    entry = coordinator.config_entry
+    entry.runtime_data = coordinator
+    coordinator._etag = f'W/"{UUID}-v3"'
+
+    result = await async_get_config_entry_diagnostics(hass, entry)
+
+    assert UUID not in str(result)
+    assert result["state"]["last_etag"] == 'W/"**REDACTED**-v3"'
 
 
 async def test_diagnostics_redacts_a_config_time_name_override(hass: HomeAssistant) -> None:
