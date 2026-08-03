@@ -1,0 +1,44 @@
+# serializer version: 1
+# name: test_diagnostics_redacts_identifying_fields
+  dict({
+    'entry': dict({
+      'data': dict({
+        'neighborhood_id': '**REDACTED**',
+      }),
+      'options': dict({
+      }),
+    }),
+    'payload': dict({
+      'color_name': 'Sunset Orange',
+      'day_index': 9692,
+      'hex': '#E4572E',
+      'hsl': list([
+        14,
+        78,
+        54,
+      ]),
+      'id': '**REDACTED**',
+      'name': '**REDACTED**',
+      'palette': 'rainbow',
+      'rgb': list([
+        228,
+        87,
+        46,
+      ]),
+      'rotation_hour': 7,
+      'seconds_until_rotation': 51230,
+      'timezone': 'America/Chicago',
+    }),
+    'state': dict({
+      'consecutive_failures': 0,
+      'effective_update_interval': 21600.0,
+      'first_failure_at': None,
+      'last_error': None,
+      'last_etag': 'W/"probe-etag"',
+      'last_event_day_index': 9692,
+      'retained_source': 'network',
+      'rotation_offset_seconds': 11,
+      'serving_retained': False,
+    }),
+  })
+# ---

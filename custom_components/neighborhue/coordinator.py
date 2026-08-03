@@ -133,6 +133,16 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         return self._retained
 
     @property
+    def last_etag(self) -> str | None:
+        """The ETag from the most recent 200/304, or None before the first fetch.
+
+        Public so diagnostics.py (a different module) does not need to reach
+        into a private attribute to report it; mirrors the `retained` property
+        above, which exists for the same reason.
+        """
+        return self._etag
+
+    @property
     def device_name(self) -> str:
         """Name override, else the upstream name, else a readable fallback.
 
