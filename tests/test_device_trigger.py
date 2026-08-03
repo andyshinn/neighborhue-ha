@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from custom_components.neighborhue.const import (
     CONF_NEIGHBORHOOD_ID,
     DOMAIN,
@@ -364,6 +366,11 @@ async def test_no_event_and_rollback_when_persist_fails(
     assert events == []
     assert coordinator.data.hex == "#E4572E"  # unchanged: never committed
     assert coordinator.last_event_hex == "#E4572E"  # rolled back, not "#00FF00"
+    # day_index must roll back in lockstep with hex: deleting
+    # `self.last_event_day_index = previous_event_day_index` leaves every
+    # other assertion in this test passing, since nothing else in the suite
+    # checks day_index after a failed persist.
+    assert coordinator.last_event_day_index == 9692  # rolled back, not 9693
 
     # Once persistence works again, the SAME colour change must still be
     # detected and announced -- not silently dropped.
@@ -374,6 +381,165 @@ async def test_no_event_and_rollback_when_persist_fails(
     assert len(events) == 1
     assert events[0].data["hex"] == "#00FF00"
     assert coordinator.data.hex == "#00FF00"
+    assert coordinator.last_event_day_index == 9693
+
+
+async def test_failed_persist_rolls_back_retained_state_not_just_the_event_fields(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
+) -> None:
+    """A failed persist must roll back `_retained`/`_etag`/`retained_source`
+    too, or a later 304 can smuggle the never-announced colour into
+    coordinator.data behind last_event_hex's back.
+
+    The `_async_update_data` Fetched branch assigns `self._retained`,
+    `self._etag`, and `retained_source` to the new colour BEFORE `await
+    self._persist()` runs. If only `last_event_hex`/`last_event_day_index`
+    roll back on a failed persist (as round 1 did), those three keep pointing
+    at the new, uncommitted colour. Reproduces the exact sequence that makes
+    that reachable:
+
+      1. clean install (establishes a retained payload)
+      2. a colour-change fetch whose persist fails -- last_event_hex rolls
+         back correctly, but (pre-fix) _retained/_etag would leak the new
+         colour
+      3. persistence recovers
+      4. a 304 arrives carrying the SAME ETag the leaked fetch would have
+         set -- entirely realistic, since the edge still holds that content
+         and our own leaked validator genuinely matches it
+      5. the 304 branch commits whatever `self._retained` holds into
+         `self.data` unconditionally
+
+    After step 5, sensors and the event bus must never disagree: either the
+    colour change was announced, or coordinator.data still holds the old
+    colour. Before the fix, step 5 flips coordinator.data to the new colour
+    while last_event_hex stays old and zero events ever fire for it.
+    """
+    entry = await setup_integration(hass, aioclient_mock)
+    coordinator = entry.runtime_data
+    events = async_capture_events(hass, EVENT_NEIGHBORHUE)
+    original_save = coordinator._store.async_save
+
+    async def failing_save(data: dict) -> None:
+        raise OSError("simulated .storage write failure")
+
+    coordinator._store.async_save = failing_save
+
+    # Step 2: a colour-change fetch whose persist fails. The response carries
+    # an ETag -- this is what would leak into self._etag pre-fix.
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, json=green_payload(), headers={"ETag": 'W/"leaked"'})
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert coordinator.last_update_success is False
+    assert events == []
+    assert coordinator.data.hex == "#E4572E"
+    # The Important-1 assertions: not just the event fields, but the
+    # retained payload itself must not have leaked the new colour.
+    assert coordinator.retained.hex == "#E4572E"
+    # Direct check on the ETag itself: the 304 below doesn't discriminate
+    # this on its own (AiohttpClientMocker matches by URL, not by which
+    # If-None-Match we actually sent), so it needs its own assertion.
+    assert coordinator._etag is None  # rolled back, not the leaked ETag
+
+    # Step 3: persistence recovers.
+    coordinator._store.async_save = original_save
+
+    # Step 4: a 304 arrives carrying the leaked ETag.
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=304, text="", headers={"ETag": 'W/"leaked"'})
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    # Step 5: sensors and the event bus must never disagree.
+    if coordinator.data.hex == "#00FF00":
+        assert len(events) == 1
+        assert events[0].data["hex"] == "#00FF00"
+    else:
+        assert coordinator.data.hex == "#E4572E"
+        assert events == []
+
+
+async def test_cancelled_error_mid_persist_does_not_corrupt_state(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
+) -> None:
+    """`except BaseException` (not `except Exception`) is deliberate:
+    asyncio.CancelledError is a BaseException, not an Exception, and a
+    cancellation landing mid-`_persist` is one of the two ways this method
+    has actually been observed to fail. Narrowing the clause to `Exception`
+    would let a CancelledError skip the rollback entirely, permanently
+    leaking last_event_hex (and, after the Important-1 fix,
+    _retained/_etag/retained_source) forward and silently dropping this
+    colour change for good.
+
+    Modeled directly on test_no_event_and_rollback_when_persist_fails, with
+    OSError swapped for CancelledError. DataUpdateCoordinator._async_refresh
+    catches asyncio.CancelledError itself and does not re-raise unless the
+    current task was actually asked to cancel (task.cancelling() > 0), which
+    it was not here -- so this awaits cleanly, exactly like the OSError case.
+    """
+    entry = await setup_integration(hass, aioclient_mock)
+    coordinator = entry.runtime_data
+    events = async_capture_events(hass, EVENT_NEIGHBORHUE)
+    original_save = coordinator._store.async_save
+
+    async def cancelled_save(data: dict) -> None:
+        raise asyncio.CancelledError()
+
+    coordinator._store.async_save = cancelled_save
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, json=green_payload())
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert coordinator.last_update_success is False
+    assert events == []
+    assert coordinator.data.hex == "#E4572E"
+    assert coordinator.last_event_hex == "#E4572E"
+    assert coordinator.last_event_day_index == 9692
+    assert coordinator.retained.hex == "#E4572E"
+
+    # Once persistence works again, the SAME colour change must still be
+    # detected and announced -- not silently dropped by the cancellation.
+    coordinator._store.async_save = original_save
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert len(events) == 1
+    assert events[0].data["hex"] == "#00FF00"
+    assert coordinator.data.hex == "#00FF00"
+
+
+async def test_failed_persist_rolls_back_retained_source_too(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
+) -> None:
+    """`retained_source` must roll back on a failed persist just like
+    `_retained`/`_etag`/the event fields do.
+
+    Starting from a fresh `setup_integration` steady state would not
+    discriminate this: retained_source is already "network" there, and the
+    Fetched branch (bug or no bug) sets it to "network" unconditionally
+    before persist runs, so a missing rollback and a correct rollback would
+    look identical. Forcing a different prior value ("store", as a restore
+    would leave it) makes a missing rollback observable.
+    """
+    entry = await setup_integration(hass, aioclient_mock)
+    coordinator = entry.runtime_data
+    coordinator.retained_source = "store"  # simulate a restored, not fetched, state
+
+    async def failing_save(data: dict) -> None:
+        raise OSError("simulated .storage write failure")
+
+    coordinator._store.async_save = failing_save
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, json=green_payload())
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert coordinator.last_update_success is False
+    assert coordinator.retained_source == "store"  # rolled back, not "network"
 
 
 async def test_event_persisted_and_dispatched_after_data_is_committed(

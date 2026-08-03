@@ -290,6 +290,11 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
             return self._retained
 
         assert isinstance(result, Fetched)
+        # Captured here, before the overwrite two lines down, so the Fetched
+        # branch's rollback (below) can restore it precisely. The stale-echo
+        # early return and the 304 branch never touch self._retained, so they
+        # have no need of this value and it is harmless there.
+        previous_etag = self._etag
         self._etag = result.etag
         self._note_http_ok()
         fresh = result.neighborhood
@@ -338,6 +343,11 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
             # that whole interval, even though the edge had plainly recovered.
             self._rotation_gave_up = False
 
+        # Captured before the reassignments two lines down, so a failed
+        # persist (below) can restore exactly what was on disk/in memory
+        # before this fetch, not just the event-tracking fields.
+        previous_retained = self._retained
+        previous_retained_source = self.retained_source
         self._rotation_retries = 0
         self._retained = fresh
         self.retained_source = "network"
@@ -367,16 +377,30 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
             # The write never landed, so core's `self.data = await
             # self._async_update_data()` (update_coordinator.py:435) never
             # completes either: self.data stays stale and last_update_success
-            # goes False. Roll last_event_hex/day_index back to what is
-            # actually on disk, and drop the queued event, so THIS SAME
-            # colour change is detected again -- and re-announced -- on the
-            # next successful refresh, rather than being silently dropped for
-            # the rest of the session (the in-memory value would otherwise
-            # already equal fresh.hex, so a later successful, unchanged fetch
-            # would never re-trigger `changed`). `except BaseException` (not
-            # Exception) is deliberate: asyncio.CancelledError is a
-            # BaseException and a cancellation landing mid-_persist is one of
-            # the two ways this method has actually been observed to fail.
+            # goes False. Roll back EVERYTHING this branch reassigned above --
+            # not just last_event_hex/day_index, but also
+            # _retained/_etag/retained_source -- to what is actually on disk,
+            # and drop the queued event. Leaving _retained/_etag pointing at
+            # the new, uncommitted colour is reachable and has been observed:
+            # a later 304 can carry an ETag that genuinely matches what the
+            # edge still serves (it is, after all, our own leaked validator),
+            # and the 304 branch commits `self._retained` into `self.data`
+            # unconditionally -- silently moving the sensors to a colour that
+            # was never announced, while last_event_hex stays on the old
+            # value forever. Rolling all five fields back together keeps the
+            # commit atomic: either the whole transition lands, or none of it
+            # does, so THIS SAME colour change is detected again -- and
+            # re-announced -- on the next successful refresh, rather than
+            # being silently dropped for the rest of the session (the
+            # in-memory value would otherwise already equal fresh.hex, so a
+            # later successful, unchanged fetch would never re-trigger
+            # `changed`). `except BaseException` (not Exception) is
+            # deliberate: asyncio.CancelledError is a BaseException and a
+            # cancellation landing mid-_persist is one of the two ways this
+            # method has actually been observed to fail.
+            self._retained = previous_retained
+            self._etag = previous_etag
+            self.retained_source = previous_retained_source
             self.last_event_hex = previous_event_hex
             self.last_event_day_index = previous_event_day_index
             self._pending_event = None
@@ -424,6 +448,24 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         clears `_pending_event` on that path, so this is a second, cheap line
         of defense against the same bug for any future code path that queues
         an event without that same rollback.
+
+        This guard is currently DEAD CODE by the repo's own tests -- deleting
+        the `if not self.last_update_success:` branch leaves the whole suite
+        green, including after the `_retained`/`_etag`/`retained_source`
+        rollback added alongside `last_event_hex`/`last_event_day_index`
+        (Task 9 fix round 2): `_pending_event` is only ever set in
+        `_async_update_data`'s Fetched-branch commit path, immediately before
+        the very `try: await self._persist()` whose `except BaseException`
+        already clears it on any failure, so within THIS coordinator's code
+        there is no reachable call path that leaves `_pending_event` non-None
+        while `last_update_success` is False -- no synchronous unit test can
+        isolate a guard whose only job is to survive a fault between two
+        `await` points inside a single already-returned coroutine, without
+        fault-injection tooling this suite doesn't have. Kept anyway, as
+        cheap defence-in-depth: it is the only thing standing between a
+        future code path (e.g. a second call site that queues an event
+        without wrapping its own persist in the same rollback) and firing an
+        event for data nothing has actually committed to.
         """
         if self._pending_event is None:
             return
