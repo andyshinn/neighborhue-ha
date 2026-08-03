@@ -205,6 +205,42 @@ async def test_429_carries_retry_after(
     assert err.value.retry_after == 42.0
 
 
+@pytest.mark.parametrize(
+    "header",
+    ["inf", "-inf", "nan", "NaN", "-5", "0", "0.0", "Wed, 21 Oct 2026 07:28:00 GMT", ""],
+    ids=["inf", "-inf", "nan", "NaN", "negative", "zero", "zero-float", "http-date", "empty"],
+)
+async def test_unusable_retry_after_is_dropped(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, header: str
+) -> None:
+    """An unusable Retry-After must come back as None, not as a number.
+
+    The coordinator turns `retry_after` straight into an `update_interval`, so
+    every value here is actively dangerous if it survives parsing:
+    `timedelta(seconds=inf)` raises OverflowError on the retain path, `nan`
+    makes every comparison False so `max()` silently returns the wrong
+    operand, and `<= 0` means "retry immediately" — the opposite of what a 429
+    asks for. `float()` on its own accepts the first six of these. The
+    HTTP-date form is valid HTTP but deliberately unsupported (see
+    `_parse_retry_after`), and must degrade to None rather than to a parse
+    crash.
+    """
+    aioclient_mock.get(URL, status=429, text="", headers={"Retry-After": header})
+    with pytest.raises(NeighborhueRateLimited) as err:
+        await make_client(hass).async_get_neighborhood(UUID)
+    assert err.value.retry_after is None
+
+
+async def test_missing_retry_after_is_none(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """No header at all is the common case and must not be an error."""
+    aioclient_mock.get(URL, status=503, text="")
+    with pytest.raises(NeighborhueRateLimited) as err:
+        await make_client(hass).async_get_neighborhood(UUID)
+    assert err.value.retry_after is None
+
+
 @pytest.mark.parametrize("status", [400, 403, 410, 451])
 async def test_other_4xx_is_a_connection_error(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, status: int

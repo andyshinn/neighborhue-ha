@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime
 import json
+import math
 import re
 from typing import Any, Final
 
@@ -334,12 +335,34 @@ class NeighborhueClient:
 
 
 def _parse_retry_after(value: str | None) -> float | None:
+    """Parse a delta-seconds `Retry-After`, or None if it is unusable.
+
+    The coordinator turns this straight into an `update_interval`, so anything
+    it cannot act on must come back as None and let the normal jittered backoff
+    apply. Bare `float()` is not enough of a filter: it happily accepts "inf",
+    "nan" and "-5". `timedelta(seconds=inf)` raises OverflowError from inside
+    the failure handler — turning a routine 429 into an unhandled crash on the
+    retain path — `nan` makes every comparison False so `max()` silently
+    returns the wrong operand, and a zero or negative delay means "retry
+    immediately", the exact opposite of what a 429 is asking for.
+
+    The HTTP-date form of `Retry-After` is deliberately not parsed. It is
+    unusable here for the same reason `_schedule_from` is anchored on
+    `seconds_until_rotation` rather than `next_rotation_at`: an absolute
+    server timestamp makes host clock skew the dominant term, and a skewed
+    clock would turn "wait 30 s" into "wait until a moment that has already
+    passed" (hot retry) or "wait several hours". Falling through to the
+    jittered ladder is strictly better than acting on a mis-derived delay.
+    """
     if value is None:
         return None
     try:
-        return float(value)
+        seconds = float(value)
     except ValueError:
         return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return seconds
 
 
 async def _read_capped(response: aiohttp.ClientResponse) -> bytes:

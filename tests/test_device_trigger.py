@@ -362,7 +362,12 @@ async def test_no_event_and_rollback_when_persist_fails(
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    assert coordinator.last_update_success is False
+    # A failed persist is a failed FETCH, not a reason to blank the colour:
+    # after the rollback the coordinator retains, exactly like any other
+    # failure (spec §7.2), so the refresh still succeeds and the entities keep
+    # reporting the last known colour.
+    assert coordinator.last_update_success is True
+    assert coordinator.serving_retained is True
     assert events == []
     assert coordinator.data.hex == "#E4572E"  # unchanged: never committed
     assert coordinator.last_event_hex == "#E4572E"  # rolled back, not "#00FF00"
@@ -431,7 +436,8 @@ async def test_failed_persist_rolls_back_retained_state_not_just_the_event_field
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    assert coordinator.last_update_success is False
+    assert coordinator.last_update_success is True  # retained, not blanked
+    assert coordinator.serving_retained is True
     assert events == []
     assert coordinator.data.hex == "#E4572E"
     # The Important-1 assertions: not just the event fields, but the
@@ -538,7 +544,8 @@ async def test_failed_persist_rolls_back_retained_source_too(
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    assert coordinator.last_update_success is False
+    assert coordinator.last_update_success is True  # retained, not blanked
+    assert coordinator.serving_retained is True
     assert coordinator.retained_source == "store"  # rolled back, not "network"
 
 

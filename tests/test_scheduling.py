@@ -630,3 +630,106 @@ async def test_backoff_gives_up_to_the_safety_interval_after_two_hours(
     await coordinator.async_refresh()
 
     assert coordinator.update_interval == SAFETY
+
+
+async def test_retry_after_is_honoured_when_it_exceeds_the_ladder(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Spec §7.2's 429/503 row: "retain + backoff, honouring `Retry-After`".
+
+    api.py has always parsed the header into
+    `NeighborhueRateLimited.retry_after`; until this fix nothing ever read it,
+    so a server explicitly asking for a five-minute pause was retried on the
+    first ladder rung (30 s, jittered to 15-45 s) — the precise behaviour the
+    header exists to prevent, aimed at a service that has just told us it is
+    shedding load.
+
+    300 s is chosen because it is far outside the jitter band of the first
+    rung (max 45 s), so no draw of `random.uniform(0.5, 1.5)` can produce it
+    by chance.
+    """
+    aioclient_mock.get(URL, json=make_payload(20 * 3600))
+    coordinator = build(hass)
+    await coordinator.async_refresh()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=429, text="", headers={"Retry-After": "300"})
+    await coordinator.async_refresh()
+
+    assert coordinator.serving_retained is True  # sanity: still retaining
+    assert coordinator.update_interval == timedelta(seconds=300)
+
+
+async def test_retry_after_never_shortens_the_ladder(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """`Retry-After` is a floor, never a replacement.
+
+    RFC 9110 §10.2.3 defines it as the MINIMUM the client is asked to wait, so
+    waiting longer is conformant and waiting less is not. Taking it as a
+    replacement would let a server (buggy, or simply misconfigured) answering
+    `Retry-After: 1` to every request pin this integration at
+    MIN_UPDATE_INTERVAL indefinitely against a public unauthenticated API that
+    is actively rate-limiting it — turning a fix for over-polling into a cause
+    of it.
+
+    Six consecutive failures walk the ladder to its 1800 s rung, which is
+    three orders of magnitude above the header's value.
+    """
+    aioclient_mock.get(URL, json=make_payload(20 * 3600))
+    coordinator = build(hass)
+    await coordinator.async_refresh()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=429, text="", headers={"Retry-After": "1"})
+    for _ in range(6):
+        await coordinator.async_refresh()
+
+    assert coordinator.update_interval >= timedelta(seconds=900)
+
+
+async def test_retry_after_does_not_override_the_two_hour_give_up(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    """The §7.2 give-up rule outranks a short `Retry-After`.
+
+    After two hours of continuous failure the ladder yields to the safety
+    interval. A rate-limited server still emitting `Retry-After: 30` at that
+    point must not drag the integration back to a 30 s poll for the rest of
+    the outage; honouring the header as a floor keeps both rules true at once.
+    """
+    aioclient_mock.get(URL, json=make_payload(20 * 3600))
+    coordinator = build(hass)
+    await coordinator.async_refresh()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=503, text="", headers={"Retry-After": "30"})
+    await coordinator.async_refresh()
+
+    freezer.tick(BACKOFF_GIVE_UP_AFTER + timedelta(minutes=1))
+    await coordinator.async_refresh()
+
+    assert coordinator.update_interval == SAFETY
+
+
+async def test_unusable_retry_after_falls_through_to_the_ladder(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """`Retry-After: inf` must not reach `timedelta(seconds=...)`.
+
+    `float("inf")` parses, and `timedelta(seconds=inf)` raises OverflowError —
+    from inside `_handle_failure`, i.e. on the retain path, converting a
+    routine 429 into an unhandled exception that blanks every entity. api.py's
+    `_parse_retry_after` rejects it so the normal jittered ladder applies
+    instead.
+    """
+    aioclient_mock.get(URL, json=make_payload(20 * 3600))
+    coordinator = build(hass)
+    await coordinator.async_refresh()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=429, text="", headers={"Retry-After": "inf"})
+    await coordinator.async_refresh()
+
+    assert coordinator.serving_retained is True
+    assert MIN_UPDATE_INTERVAL <= coordinator.update_interval <= timedelta(seconds=45)

@@ -20,6 +20,7 @@ from .api import (
     NeighborhueClient,
     NeighborhueError,
     NeighborhueInvalidResponse,
+    NeighborhueRateLimited,
     NotModified,
 )
 from .const import (
@@ -383,11 +384,9 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         # create a never-awaited coroutine and write nothing.
         try:
             await self._persist()
-        except BaseException:
-            # The write never landed, so core's `self.data = await
-            # self._async_update_data()` (update_coordinator.py:435) never
-            # completes either: self.data stays stale and last_update_success
-            # goes False. Roll back EVERYTHING this branch reassigned above --
+        except BaseException as exc:
+            # The write never landed, so the new colour must not be committed.
+            # Roll back EVERYTHING this branch reassigned above --
             # not just last_event_hex/day_index, but also
             # _retained/_etag/retained_source -- to what is actually on disk,
             # and drop the queued event. Leaving _retained/_etag pointing at
@@ -414,6 +413,25 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
             self.last_event_hex = previous_event_hex
             self.last_event_day_index = previous_event_day_index
             self._pending_event = None
+            # Having rolled back, this is just another failed fetch, and spec
+            # §7.2's "retain on ANYTHING that is not a confirmed deletion"
+            # applies to it like any other. Letting it propagate instead would
+            # blank the colour sensor for a whole safety interval and record
+            # none of the §7.3 failure state: _handle_failure is what sets
+            # consecutive_failures / first_failure_at / last_error /
+            # serving_retained AND what calls _schedule_backoff(), so a bare
+            # `raise` here leaves update_interval on whatever _schedule_from()
+            # computed for the payload just rolled away from -- up to six
+            # hours before the next attempt, with the integration's own
+            # observability reporting that nothing is wrong.
+            #
+            # CancelledError must still propagate untouched: it is a
+            # BaseException, not an Exception, and swallowing a cancellation
+            # (returning a value from a coroutine that was asked to stop)
+            # corrupts task shutdown. It is also not a service failure, so
+            # recording it as one would be wrong on its own terms.
+            if isinstance(exc, Exception):
+                return self._handle_failure(exc)
             raise
         return fresh
 
@@ -529,6 +547,7 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
             )
 
         self._schedule_backoff()
+        self._honour_retry_after(err)
 
         if self._retained is None:
             raise UpdateFailed(str(err)) from err
@@ -554,6 +573,23 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
                 self._not_found_count,
                 now - self._not_found_since,
             )
+            # This branch bypasses _handle_failure, so it must record the
+            # §7.3 failure state and set a schedule itself. Without this,
+            # NOTHING assigns update_interval again for the life of the entry:
+            # it freezes on whatever jittered backoff step the LAST
+            # pre-threshold 404 drew (as little as ~30 s), so a resource we
+            # have positively concluded is deleted keeps being polled up to
+            # ~2900 times a day, forever, against a public unauthenticated
+            # API. The safety interval is the right cadence here: the
+            # neighbourhood could be recreated, so we must not stop entirely,
+            # but there is nothing left to be timely about.
+            self.consecutive_failures += 1
+            self.last_error = repr(err)
+            # Entities are about to go unavailable, so we are emphatically NOT
+            # serving the retained payload any more, whatever the last
+            # pre-threshold failure left this at.
+            self.serving_retained = False
+            self.update_interval = self._safety_interval
             raise UpdateFailed("neighborhood_not_found") from err
 
         return self._handle_failure(err)
@@ -602,6 +638,35 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         """Short bounded ladder to outlast a stale shared-cache entry."""
         index = min(self._rotation_retries - 1, len(ROTATION_RETRY_LADDER) - 1)
         self.update_interval = timedelta(seconds=ROTATION_RETRY_LADDER[index])
+
+    def _honour_retry_after(self, err: Exception) -> None:
+        """Never retry sooner than a 429/503 explicitly asked us to.
+
+        Spec §7.2 requires the 429/503 row to honour `Retry-After`; api.py has
+        always parsed it into `NeighborhueRateLimited.retry_after` and, until
+        now, nothing read it, so a server asking for a five-minute pause got
+        retried on the 30 s ladder step instead.
+
+        Applied as a FLOOR on top of the ladder, not as a replacement for it.
+        `Retry-After` is defined as the MINIMUM the client is asked to wait
+        (RFC 9110 §10.2.3), so waiting longer is fully conformant while
+        waiting less is not — and taking it as a replacement would be a real
+        regression in two directions this integration cares about. It would
+        let `Retry-After: 1`, repeated, pin us to MIN_UPDATE_INTERVAL forever
+        against a public unauthenticated API that is actively rate-limiting
+        us; and it would override the §7.2 rule that two hours of continuous
+        failure yields to the safety interval. As a floor it can only ever
+        make us gentler, which is the only direction a rate-limit response
+        should be able to push a client.
+        """
+        if not isinstance(err, NeighborhueRateLimited) or err.retry_after is None:
+            return
+        # _schedule_backoff always assigns, and already floors at
+        # MIN_UPDATE_INTERVAL, so this max() cannot drop below that floor.
+        assert self.update_interval is not None
+        self.update_interval = max(
+            self.update_interval, timedelta(seconds=err.retry_after)
+        )
 
     def _schedule_backoff(self) -> None:
         """Jittered backoff. Jitter is mandatory, not cosmetic.
