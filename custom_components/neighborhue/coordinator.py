@@ -351,6 +351,8 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         # have announced something before, so a difference is a real change,
         # even if it happened while Home Assistant was down.
         should_fire = self.last_event_hex is not None and changed
+        previous_event_hex = self.last_event_hex
+        previous_event_day_index = self.last_event_day_index
         if changed:
             self.last_event_hex = fresh.hex
             self.last_event_day_index = fresh.day_index
@@ -359,7 +361,26 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         # Persist BEFORE the event is dispatched, so a crash between the two
         # cannot double-fire. _persist is an async def -- a bare call would
         # create a never-awaited coroutine and write nothing.
-        await self._persist()
+        try:
+            await self._persist()
+        except BaseException:
+            # The write never landed, so core's `self.data = await
+            # self._async_update_data()` (update_coordinator.py:435) never
+            # completes either: self.data stays stale and last_update_success
+            # goes False. Roll last_event_hex/day_index back to what is
+            # actually on disk, and drop the queued event, so THIS SAME
+            # colour change is detected again -- and re-announced -- on the
+            # next successful refresh, rather than being silently dropped for
+            # the rest of the session (the in-memory value would otherwise
+            # already equal fresh.hex, so a later successful, unchanged fetch
+            # would never re-trigger `changed`). `except BaseException` (not
+            # Exception) is deliberate: asyncio.CancelledError is a
+            # BaseException and a cancellation landing mid-_persist is one of
+            # the two ways this method has actually been observed to fail.
+            self.last_event_hex = previous_event_hex
+            self.last_event_day_index = previous_event_day_index
+            self._pending_event = None
+            raise
         return fresh
 
     def _build_event(self, neighborhood: Neighborhood) -> dict[str, Any]:
@@ -389,8 +410,25 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
 
     @callback
     def _async_refresh_finished(self) -> None:
-        """Dispatch the queued event once self.data is committed."""
+        """Dispatch the queued event once self.data is committed.
+
+        Core calls this unconditionally after the try/except/finally in
+        DataUpdateCoordinator._async_refresh (update_coordinator.py ~line
+        574) -- including when _async_update_data raised, i.e. when
+        last_update_success is False and self.data was never updated. Without
+        the guard below, an event queued moments before `await
+        self._persist()` raised would still fire here, announcing a colour
+        no entity has actually committed to, and -- because the persisted
+        last_event_hex is still the old value -- announcing it AGAIN on the
+        next restart. _async_update_data's own `except BaseException` already
+        clears `_pending_event` on that path, so this is a second, cheap line
+        of defense against the same bug for any future code path that queues
+        an event without that same rollback.
+        """
         if self._pending_event is None:
+            return
+        if not self.last_update_success:
+            self._pending_event = None
             return
         payload, self._pending_event = self._pending_event, None
         self.hass.bus.async_fire(EVENT_NEIGHBORHUE, payload)
