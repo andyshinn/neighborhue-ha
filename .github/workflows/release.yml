@@ -1,0 +1,28 @@
+name: Release
+
+# HACS resolves the version it installs from the GitHub release TAG; Home
+# Assistant reports the version from manifest.json. Nothing else keeps the
+# two in sync, so a tag pushed without bumping the manifest silently ships
+# one version to HACS's UI and a different one to hass. This job fails the
+# release the moment that happens, instead of a maintainer finding out from
+# a confused bug report.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  sync-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check manifest version matches the tag
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          MANIFEST=$(python -c "import json;print(json.load(open('custom_components/neighborhue/manifest.json'))['version'])")
+          if [ "$TAG" != "$MANIFEST" ]; then
+            echo "::error::tag $TAG != manifest version $MANIFEST"
+            exit 1
+          fi
