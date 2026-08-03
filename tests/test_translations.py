@@ -117,8 +117,21 @@ def test_no_urls_in_translation_values() -> None:
 
 
 def test_data_description_keys_exist_in_data() -> None:
-    """hassfest requires every data_description key to exist under data."""
+    """hassfest requires every data_description key to exist under data.
+
+    This must also descend into `sections` (a collapsed sub-group within a
+    step, e.g. config.step.user.sections.advanced) -- hassfest applies the
+    same data/data_description pairing requirement one level down there, and
+    this integration's only section (`advanced`, holding `base_url`) is
+    exactly the case a shallow, step-only check would miss. Proven: deleting
+    `sections.advanced.data.base_url` while its `data_description` entry
+    stays is a real hassfest-rejectable state and, before this fix, passed
+    silently.
+    """
     for section in ("config", "options"):
         for step in TRANSLATIONS[section]["step"].values():
             for key in step.get("data_description", {}):
                 assert key in step["data"], f"{key} missing from data"
+            for sec in step.get("sections", {}).values():
+                for key in sec.get("data_description", {}):
+                    assert key in sec.get("data", {}), f"{key} missing from section data"

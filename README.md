@@ -106,6 +106,28 @@ three fields together, without the collapsed section.)
 You can add more than one neighbourhood; each becomes its own device. Adding
 the same neighbourhood id twice is rejected as already configured.
 
+### Naming
+
+A neighbourhood with no upstream name — the normal case; the live demo
+neighbourhood itself has a blank name — falls back to an id-derived device
+name, which in turn feeds every entity id for that device. For neighbourhood
+id `6e2cd395-4d85-4ee5-9eca-f4739b4b68c1` with no name set anywhere, that
+looks like:
+
+```
+device name:                       Neighborhue 6e2cd395
+sensor.neighborhue_6e2cd395_color
+sensor.neighborhue_6e2cd395_next_rotation
+sensor.neighborhue_6e2cd395_last_updated
+binary_sensor.neighborhue_6e2cd395_stale
+```
+
+Two ways to get a readable name instead: set it once in the Neighborhue web
+app — this fixes the name for every Home Assistant instance (or anything
+else) pointed at that neighbourhood, since it changes what the service itself
+reports — or set the **Name** field in the config flow above, which only
+overrides it locally, for this installation.
+
 ### Reconfigure
 
 Every entry has a **Reconfigure** action (device page, or the entry's `⋮`
@@ -137,12 +159,15 @@ below is only an example, taken from this repo's own test fixtures):
 | Last updated | `sensor.sunset_hill_last_updated` | diagnostic | Timestamp of the last time the service was *actually reached* (HTTP 200 or 304) — not merely the last poll attempt, and not updated while serving a retained colour during an outage. |
 | Stale | `binary_sensor.sunset_hill_stale` | diagnostic | Problem sensor. Turns on when the held colour is more than 30 minutes past its scheduled rotation with no successful refresh — a grace period so a routine few-second scheduling lag doesn't alarm every single day. |
 
-Only **Color** and **Next rotation** go `unavailable` when the integration
-has never successfully fetched anything. **Last updated** and **Stale** are
-diagnostic entities that deliberately stay available (reporting `off`/a past
-timestamp) through an outage, since a "there's a problem" sensor that itself
-goes unavailable exactly when there's a problem defeats an automation wired
-to `to: 'on'`.
+Only **Color** and **Next rotation** go `unavailable` — either when the
+integration has never successfully fetched anything, *or* after a
+neighbourhood is confirmed deleted upstream (several confirmed 404s spread
+over more than an hour; see "Persistence and resilience" below), even if it
+had been fetching successfully for months beforehand. **Last updated** and
+**Stale** are diagnostic entities that deliberately stay available (reporting
+`off`/a past timestamp) through both of those, since a "there's a problem"
+sensor that itself goes unavailable exactly when there's a problem defeats an
+automation wired to `to: 'on'`.
 
 ### The optional change trigger
 
@@ -189,8 +214,14 @@ trigger:
 ```
 
 The device trigger and the `neighborhue_event` event it wraps only fire on a
-genuine colour change (different `hex`), never on the first fetch after
-Home Assistant starts, and never on attribute-only churn.
+genuine colour change (different `hex`) and never on attribute-only churn.
+They also never fire on the very first fetch of a brand-new install, before
+anything has ever been announced. They **do** fire on the first fetch after
+a restart if the colour rotated while Home Assistant was down — that's
+deliberate, not a bug: the last announced colour is persisted to disk
+alongside the colour itself, so a rotation that happened while you were
+offline is still reported as the real change it is, once Home Assistant
+comes back and confirms it.
 
 ## Persistence and resilience
 
