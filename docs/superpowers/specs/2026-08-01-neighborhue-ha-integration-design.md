@@ -256,8 +256,10 @@ class NeighborhueClient:
 restore:** `hex` uppercased with a leading `#`; `rgb`/`hsl` coerced to `list[int]`; `name`,
 `palette`, `color.name` preserved as `str | None`.
 
-**Exceptions:** `NeighborhueConnectionError` (transport, timeout, 5xx, redirect-host mismatch,
-oversized body), `NeighborhueInvalidResponse` (any shape/parse/id-mismatch failure),
+**Exceptions:** `NeighborhueConnectionError` (transport, timeout, 5xx, redirect-host mismatch),
+`NeighborhueInvalidResponse` (any shape/parse/id-mismatch failure, and an oversized body — it is
+a body we cannot trust, not a transport fault; §7.2's table groups it with malformed for the same
+reason, and the two said different things until this was corrected),
 `NeighborhoodNotFound` (**only** when the response is 404 *and* the JSON body carries
 `error == "neighborhood_not_found"`), `NeighborhueRateLimited` (429/503, carrying `Retry-After`).
 
@@ -447,8 +449,11 @@ to **120 s old** — and the deterministic 5–25 s offset places the rotation f
 window. A first rotation fetch returning yesterday's `day_index` is therefore an expected outcome,
 not a clock-skew anomaly, and the ladder above is what makes the design correct rather than merely
 defensive. Its early steps are sized for exactly this: 30 s → 60 s → 120 s clears the SWR window, so
-the state change lands within ~30–120 s of the true rotation in the worst case and at the 5–25 s
-offset whenever the edge is warm.
+the state change lands at the 5–25 s offset whenever the edge is warm, and within ~220 s of the
+true rotation in the worst case. That figure is the ladder simulated against a full 120 s edge lag:
+the polls land at +10, +40, +100 and +220 s, and it is the +220 s one that first sees the new
+colour-day. (An earlier draft said “~30–120 s”, which is the width of the SWR window rather than
+the sum of the ladder steps needed to outlast it.)
 
 The alternative — sending `Cache-Control: no-cache` on the *first* rotation fetch to guarantee a
 5–25 s landing — is deliberately rejected: it makes every client in a neighbourhood bypass the edge
@@ -474,7 +479,7 @@ only one case re-raises:
 | Bare 404, or 404 without `error == "neighborhood_not_found"` | retain + backoff |
 | 304 with a retained payload | `http_ok`; refresh `last_updated` only |
 | **304 with no retained payload** | treated as a failed fetch — never success |
-| Confirmed `neighborhood_not_found`, ≥3 consecutive, spanning ≥1 h | `UpdateFailed` + repair issue |
+| Confirmed `neighborhood_not_found`, ≥3 consecutive, spanning ≥1 h | `UpdateFailed` (see repairs note below) |
 | Any failure with no retained payload at all | `UpdateFailed` |
 
 `UpdateFailed` behaves differently depending on when it is raised. After setup it marks the
@@ -502,7 +507,17 @@ top of the retained-success path:
 - First failure of a run: **WARNING**, with the exception.
 - Subsequent consecutive failures: DEBUG.
 - Recovery: INFO.
-- Held colour more than 48 h stale: one repair issue via `homeassistant.helpers.issue_registry`.
+- Held colour more than 48 h stale: surfaced by `binary_sensor.<name>_stale`, which is a PROBLEM
+  device class and stays available precisely when the primary entities do not.
+
+> **Repairs are out of scope for 0.1.0.** Earlier drafts of this section and of the §7.2 table
+> promised repair issues via `homeassistant.helpers.issue_registry` for the confirmed-deletion and
+> stale-colour cases. They were descoped during implementation and never built — there is no
+> `issue_registry` import anywhere in `custom_components/`, and no `issues` block in
+> `translations/en.json`. Both conditions are already observable without them: a confirmed deletion
+> makes the primary entities unavailable and is logged at ERROR, and a stale held colour is exactly
+> what the stale binary sensor reports. Recorded here so the contract matches the code rather than
+> describing an integration that was never shipped.
 
 Coordinator failure state, all exposed in diagnostics: `consecutive_failures`, `first_failure_at`,
 `last_error` (repr + status), `serving_retained`, `retained_source` (`store` | `network`),
@@ -783,8 +798,12 @@ or non-OSI license. MIT.
 **Workflows.** `validate.yml` runs `hacs/action@main` with `category: integration` (no `GITHUB_TOKEN`
 needed — the action defaults `github_token` to `${{ github.token }}`) and
 `home-assistant/actions/hassfest@master`. `test.yml` runs pytest on **Python 3.14** — phcc declares
-`requires_python >= 3.14`. `release.yml` fires on `release: published`, rewrites the manifest `version`
-to the tag with any leading `v` stripped, and fails if they disagree; a PR check asserts the manifest
+`requires_python >= 3.14`. `release.yml` fires on `release: published` and FAILS the release if the manifest `version` and the
+tag (any leading `v` stripped) disagree. It deliberately does not rewrite the manifest, and so runs
+with no write permission: a rewrite would happen after the release is published, putting the
+corrected commit on the branch but NOT in the tag HACS installs from — the shipped artifact would
+be exactly as wrong, with the branch now disagreeing with the tag too. (An earlier draft asked for
+both a rewrite and a disagreement check, which cannot both happen.) a PR check asserts the manifest
 version is not below the latest published release. HACS resolves the installable version from the
 release tag while HA reports the manifest version, and nothing otherwise keeps them in sync.
 

@@ -38,7 +38,14 @@ def test_hacs_json() -> None:
     hacs = _load(REPO / "hacs.json")
     assert hacs["name"] == "Neighborhue"
     assert hacs["content_in_root"] is False
-    assert hacs["homeassistant"] == "2025.12.0"
+    # Raised from 2025.12.0 after the floor was actually executed for the
+    # first time: 2025.12.0's dependency set resolves aiodns 3.5.0 against
+    # pycares 5.0.1, which cannot even be imported
+    # (`module 'pycares' has no attribute 'ares_query_a_result'`). 2025.12.4
+    # pins aiodns 3.6.1 and installs clean. Kept in lockstep with the CI job
+    # that proves it, so the declared floor can never again be one nobody has
+    # run.
+    assert hacs["homeassistant"] == "2025.12.4"
     # Undocumented no-op; must not be reintroduced.
     assert "render_readme" not in hacs
 

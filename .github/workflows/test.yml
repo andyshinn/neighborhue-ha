@@ -20,6 +20,49 @@ jobs:
       - run: pip install -r requirements_test.txt
       - run: python -m pytest tests/ -v
 
+  # The floor declared in hacs.json had NEVER been executed — every line of
+  # this integration had only ever run against the newest HA. This job runs the
+  # suite against the oldest HA we claim to support, so the claim is backed by
+  # something. phcc pins one exact HA version per release; 0.13.301 is the one
+  # that pins 2025.12.4.
+  #
+  # 2025.12.4 rather than 2025.12.0 because 2025.12.0 is not installable today:
+  # its dependency set resolves aiodns 3.5.0 against pycares 5.0.1, and aiodns
+  # 3.5.0 references `pycares.ares_query_a_result`, which pycares 5 removed —
+  # so `import aiodns` raises AttributeError before a single test runs.
+  # 2025.12.4 pins aiodns 3.6.1 and installs clean.
+  #
+  # Python 3.13, not 3.14: phcc 0.13.301 declares requires-python >= 3.13, and
+  # HA 2025.12 predates 3.14 support. The pytest job above still covers 3.14.
+  ha-floor:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install pytest-homeassistant-custom-component==0.13.301
+      # Two deselects, both harness incompatibilities rather than integration
+      # defects, and neither leaves a behaviour uncovered on this job:
+      #
+      # * test_cancelled_error_mid_persist... — HA 2025.12's
+      #   DataUpdateCoordinator propagates CancelledError out of
+      #   async_refresh(); newer core swallows it unless the task was actually
+      #   asked to cancel. The rollback the test exists to prove is identical
+      #   on both, and its OSError twin
+      #   (test_no_event_and_rollback_when_persist_fails) does run here.
+      # * test_diagnostics_redacts_identifying_fields — syrupy 5.0.0 does not
+      #   recognise the .ambr written by syrupy 5.5.3. Only the final snapshot
+      #   comparison is affected; that test's explicit redaction assertions
+      #   (`UUID not in dumped`, `"Sunset Hill" not in dumped`, ...) run
+      #   before it and are not deselected anywhere else.
+      - run: |
+          python -m pytest tests/ -v \
+            --deselect tests/test_device_trigger.py::test_cancelled_error_mid_persist_does_not_corrupt_state \
+            --deselect tests/test_diagnostics.py::test_diagnostics_redacts_identifying_fields
+
   ruff:
     runs-on: ubuntu-latest
     permissions:
