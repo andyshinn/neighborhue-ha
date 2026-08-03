@@ -135,3 +135,51 @@ def test_data_description_keys_exist_in_data() -> None:
             for sec in step.get("sections", {}).values():
                 for key in sec.get("data_description", {}):
                     assert key in sec.get("data", {}), f"{key} missing from section data"
+
+
+def test_every_entity_translation_key_has_an_icon() -> None:
+    """Every entity must resolve an icon in icons.json, not just a name.
+
+    icons.json is validated by NOTHING in this repo today. hassfest checks its
+    shape, but hassfest runs only in CI — and until that CI exists on a real
+    remote, the file has never been checked at all. Its failure mode is also
+    quiet: a missing entry does not error, it just falls back to the
+    platform's generic icon, so `sensor.<name>_color` silently renders with
+    the default sensor glyph instead of mdi:palette and nothing anywhere says
+    why.
+
+    Deliberately mirrors test_every_translation_key_has_a_name: same scrape of
+    the real source, same non-empty guard (without it, a regex that has
+    drifted returns set() and `set() <= entries` is tautologically true).
+    """
+    keys = set(re.findall(r'_attr_translation_key\s*=\s*"([a-z_]+)"', _source()))
+    keys |= set(re.findall(r'super\(\).__init__\(coordinator,\s*"([a-z_]+)"\)', _source()))
+    assert keys, "no translation keys found — check the regex against sensor.py/binary_sensor.py"
+
+    icons = json.loads((INTEGRATION / "icons.json").read_text(encoding="utf-8"))
+    entries = {
+        key
+        for platform in icons["entity"].values()
+        for key in platform
+    }
+    assert keys <= entries, f"missing icons.json entries for {keys - entries}"
+
+
+def test_icons_json_declares_no_unknown_entities() -> None:
+    """The reverse direction: an icons.json entry for an entity that no longer
+    exists is dead config that quietly outlives a rename.
+
+    Paired with the test above, the two pin the sets equal, so neither a new
+    entity without an icon nor a deleted entity with a stale one survives.
+    """
+    keys = set(re.findall(r'_attr_translation_key\s*=\s*"([a-z_]+)"', _source()))
+    keys |= set(re.findall(r'super\(\).__init__\(coordinator,\s*"([a-z_]+)"\)', _source()))
+    assert keys
+
+    icons = json.loads((INTEGRATION / "icons.json").read_text(encoding="utf-8"))
+    entries = {
+        key
+        for platform in icons["entity"].values()
+        for key in platform
+    }
+    assert entries <= keys, f"icons.json has entries for unknown entities: {entries - keys}"

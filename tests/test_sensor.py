@@ -4,6 +4,12 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_capture_events,
+)
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
+
 from custom_components.neighborhue.const import (
     CONF_BASE_URL,
     CONF_NEIGHBORHOOD_ID,
@@ -14,14 +20,7 @@ from custom_components.neighborhue.const import (
 from homeassistant.const import EVENT_STATE_CHANGED, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
-from homeassistant.util import dt as dt_util
-from homeassistant.util import slugify
-
-from pytest_homeassistant_custom_component.common import (
-    MockConfigEntry,
-    async_capture_events,
-)
-from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
+from homeassistant.util import dt as dt_util, slugify
 
 from tests.conftest import setup_integration
 from tests.test_api import PAYLOAD, URL, UUID, make_payload

@@ -8,6 +8,7 @@ from typing import Any
 
 from aiohttp import ClientError
 import pytest
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.neighborhue.api import (
     Fetched,
@@ -21,8 +22,6 @@ from custom_components.neighborhue.api import (
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
-
-from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 UUID = "6e2cd395-4d85-4ee5-9eca-f4739b4b68c1"
 BASE = "https://api.neighborhue.app"

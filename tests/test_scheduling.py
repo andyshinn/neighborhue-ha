@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
+
 from custom_components.neighborhue.const import (
     BACKOFF_GIVE_UP_AFTER,
     MIN_UPDATE_INTERVAL,
@@ -12,8 +14,6 @@ from custom_components.neighborhue.const import (
     ROTATION_RETRY_MAX_ATTEMPTS,
 )
 from homeassistant.core import HomeAssistant
-
-from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from tests.test_api import PAYLOAD, URL, UUID, make_payload
 from tests.test_coordinator import SAFETY, build

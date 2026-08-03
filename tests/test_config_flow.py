@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
-import pytest
+import re
 
+import pytest
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
+
+from custom_components.neighborhue import async_user_agent
 from custom_components.neighborhue.config_flow import SECTION_ADVANCED, extract_uuid
 from custom_components.neighborhue.const import (
     CONF_BASE_URL,
@@ -13,11 +18,10 @@ from custom_components.neighborhue.const import (
     DOMAIN,
 )
 from homeassistant.config_entries import SOURCE_USER
+from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
-
-from pytest_homeassistant_custom_component.common import MockConfigEntry
-from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
+from homeassistant.loader import async_get_integration
 
 from tests.test_api import BASE, PAYLOAD, URL, UUID, make_payload
 
@@ -508,3 +512,58 @@ async def test_translation_keys_exist_for_every_error_and_abort() -> None:
         "unique_id_mismatch",
     ):
         assert key in aborts
+
+
+async def test_config_flow_sends_the_versioned_user_agent(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Spec §5: `neighborhue-ha/<manifest version> (HomeAssistant/<ha version>)`.
+
+    The config flow's validation fetch is the FIRST request an upstream
+    operator ever sees from an install, and it used to send a flat
+    `neighborhue-ha/config-flow` with no versions in it at all — the one
+    request where being identifiable matters most was the one request that
+    was not. Now it shares `async_user_agent()` with the coordinator, so the
+    two cannot drift.
+
+    Asserted against the manifest and the running HA version rather than a
+    literal, so a version bump does not require editing this test, and against
+    the shape too — a helper that silently returned "" would satisfy a bare
+    `in` check against nothing.
+    """
+    aioclient_mock.get(URL, json=make_payload())
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_NEIGHBORHOOD_ID: UUID}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+    integration = await async_get_integration(hass, DOMAIN)
+    expected = f"neighborhue-ha/{integration.version} (HomeAssistant/{HA_VERSION})"
+    # mock_calls entries are (method, url, data, headers).
+    sent = aioclient_mock.mock_calls[0][3]["User-Agent"]
+    assert sent == expected
+    assert re.fullmatch(
+        r"neighborhue-ha/\d+\.\d+\.\d+ \(HomeAssistant/[^)]+\)", sent
+    ), sent
+
+
+async def test_coordinator_sends_the_same_user_agent_as_the_config_flow(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """One User-Agent for the whole integration, not one per call site.
+
+    Pins the other half of the shared helper: setup and the config flow must
+    send byte-identical values, so an operator correlating traffic to a
+    release sees one string, not two.
+    """
+    from tests.conftest import setup_integration
+
+    aioclient_mock.get(URL, json=make_payload())
+    await setup_integration(hass, aioclient_mock)
+
+    expected = await async_user_agent(hass)
+    assert aioclient_mock.mock_calls[-1][3]["User-Agent"] == expected
+    assert "config-flow" not in expected

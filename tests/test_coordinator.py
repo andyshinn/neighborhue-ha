@@ -7,6 +7,11 @@ import errno
 from typing import Any
 
 import pytest
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_capture_events,
+)
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.neighborhue.api import NeighborhueClient
 from custom_components.neighborhue.const import (
@@ -19,12 +24,6 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
-from pytest_homeassistant_custom_component.common import (
-    MockConfigEntry,
-    async_capture_events,
-)
-from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
-
 from tests.conftest import setup_integration
 from tests.test_api import BASE, URL, UUID, make_payload
 
@@ -36,6 +35,36 @@ def build(hass: HomeAssistant, neighborhood_id: str = UUID) -> NeighborhueCoordi
     entry.add_to_hass(hass)
     client = NeighborhueClient(async_get_clientsession(hass), BASE, "neighborhue-ha/test")
     return NeighborhueCoordinator(hass, entry, client, neighborhood_id, SAFETY)
+
+
+async def test_coordinator_is_bound_to_its_config_entry(hass: HomeAssistant) -> None:
+    """`config_entry=` must be passed explicitly, and it degrades SILENTLY.
+
+    It is load-bearing: core uses it to auto-register `async_shutdown` via
+    `config_entry.async_on_unload` (without it the refresh timer outlives the
+    entry), to honour the `pref_disable_polling` system option, and to name the
+    background refresh task. `device_name` also reads
+    `self.config_entry.data["name"]` for the user's override.
+
+    Omitting it does not raise and does not even warn here. Core's
+    `DataUpdateCoordinator.__init__` calls `frame.report_usage(...,
+    custom_integration_behavior=frame.ReportBehavior.IGNORE)` and falls back to
+    `config_entries.current_entry.get()` — so for a CUSTOM integration the only
+    signal is silence.
+
+    That fallback is also why this test builds the coordinator directly rather
+    than going through `setup_integration`: inside `async_setup_entry` the
+    `current_entry` ContextVar is set, so the fallback returns the right entry
+    anyway and an assertion made there would pass with or without the argument.
+    Constructed outside any entry-setup context, the ContextVar is unset and
+    the fallback yields None, which is what makes this discriminating.
+    """
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, data={})
+    entry.add_to_hass(hass)
+    client = NeighborhueClient(async_get_clientsession(hass), BASE, "neighborhue-ha/test")
+    coordinator = NeighborhueCoordinator(hass, entry, client, UUID, SAFETY)
+
+    assert coordinator.config_entry is entry
 
 
 async def test_first_success_populates_data(

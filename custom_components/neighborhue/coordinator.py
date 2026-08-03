@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import random
 from datetime import datetime, timedelta
+import random
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -234,10 +234,6 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
                 "payload": self._retained.as_dict(),
             }
         )
-
-    async def async_remove_store(self) -> None:
-        """Delete the persisted payload."""
-        await self._store.async_remove()
 
     async def _async_update_data(self) -> Neighborhood:
         """Fetch, or fall back to the retained payload.

@@ -6,18 +6,17 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
+from custom_components.neighborhue.api import NeighborhueClient
 from custom_components.neighborhue.const import DOMAIN, STORAGE_VERSION
 from custom_components.neighborhue.coordinator import NeighborhueCoordinator
-from custom_components.neighborhue.api import NeighborhueClient
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
-
-from pytest_homeassistant_custom_component.common import MockConfigEntry
-from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from tests.test_api import BASE, PAYLOAD, URL, UUID, make_payload
 from tests.test_coordinator import SAFETY
@@ -210,22 +209,6 @@ async def test_two_entries_do_not_share_storage(
 
     assert hass_storage[f"{DOMAIN}.a"]["data"]["payload"]["hex"] == "#E4572E"
     assert hass_storage[f"{DOMAIN}.b"]["data"]["payload"]["hex"] == "#00FF00"
-
-
-async def test_remove_store_deletes_the_file(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, hass_storage: dict
-) -> None:
-    """async_remove_store must delete the stored document."""
-    entry = MockConfigEntry(domain=DOMAIN, unique_id=UUID, entry_id="entry1", data={})
-    entry.add_to_hass(hass)
-    aioclient_mock.get(URL, json=make_payload())
-
-    coordinator = build_with_entry(hass, entry)
-    await coordinator.async_config_entry_first_refresh()
-    assert f"{DOMAIN}.entry1" in hass_storage
-
-    await coordinator.async_remove_store()
-    assert f"{DOMAIN}.entry1" not in hass_storage
 
 
 async def test_fetched_at_tracks_contact_not_colour_change(

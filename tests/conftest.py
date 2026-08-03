@@ -1,5 +1,13 @@
 """Fixtures for Neighborhue tests."""
 
+# ruff: noqa: I001 - import ORDER in this file is load-bearing, see below.
+# `ruff check --fix` sorts the pytest_homeassistant_custom_component imports
+# above `import custom_components`, which is the one reordering in this repo
+# that touches a documented constraint rather than pure style. Left pinned
+# rather than reformatted: nothing about a green suite proves the reordered
+# form is safe under a different collection order, and there is no upside to
+# trading that for alphabetical tidiness in a nineteen-line import block.
+
 from __future__ import annotations
 
 from collections.abc import Generator

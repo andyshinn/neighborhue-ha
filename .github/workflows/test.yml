@@ -13,6 +13,26 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
+          # pytest-homeassistant-custom-component requires >= 3.14; on 3.12/3.13
+          # the install fails with an opaque resolver error rather than a clear
+          # "requires-python" message.
           python-version: "3.14"
       - run: pip install -r requirements_test.txt
       - run: python -m pytest tests/ -v
+
+  ruff:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      # Pinned, not floating. `[tool.ruff]` had been configured in
+      # pyproject.toml since the first commit but ruff was never actually run
+      # anywhere, and an unpinned `pip install ruff` turns every default-rule
+      # change in a new ruff release into a surprise red build on an unrelated
+      # PR. Bump this deliberately.
+      - run: pip install ruff==0.16.1
+      - run: ruff check .

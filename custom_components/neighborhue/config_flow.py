@@ -17,6 +17,7 @@ from homeassistant.core import callback
 from homeassistant.data_entry_flow import section
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from . import async_user_agent
 from .api import (
     Fetched,
     NeighborhoodNotFound,
@@ -199,7 +200,9 @@ class NeighborhueConfigFlow(ConfigFlow, domain=DOMAIN):
         as an error — the caller falls back to an id-derived title for that.
         """
         client = NeighborhueClient(
-            async_get_clientsession(self.hass), base_url, "neighborhue-ha/config-flow"
+            async_get_clientsession(self.hass),
+            base_url,
+            await async_user_agent(self.hass),
         )
         try:
             result = await client.async_get_neighborhood(neighborhood_id)

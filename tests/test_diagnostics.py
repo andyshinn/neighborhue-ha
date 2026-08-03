@@ -5,9 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 from aiohttp import ClientError
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.util import dt as dt_util
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.components.diagnostics import (
     get_diagnostics_for_config_entry,
@@ -24,6 +22,10 @@ from custom_components.neighborhue.api import Neighborhood, NeighborhueClient
 from custom_components.neighborhue.const import CONF_NEIGHBORHOOD_ID, DOMAIN
 from custom_components.neighborhue.coordinator import NeighborhueCoordinator
 from custom_components.neighborhue.diagnostics import async_get_config_entry_diagnostics
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.util import dt as dt_util
+
 from tests.conftest import setup_integration
 from tests.test_api import BASE, URL, UUID, make_payload
 from tests.test_coordinator import build
@@ -291,3 +293,85 @@ async def test_clock_skew_seconds_matches_expected_minus_observed(
     result = await async_get_config_entry_diagnostics(hass, entry)
 
     assert result["state"]["clock_skew_seconds"] == 120
+
+
+async def test_diagnostics_scrubs_the_config_time_name_out_of_last_error(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """`_scrub`'s `name` half needs a failure that actually embeds the name.
+
+    Every other test in this module exercises only the UUID half: dropping
+    `entry.data["name"]` from the `secrets` tuple entirely left all of them
+    green, because `async_redact_data` (which handles `entry.data` and
+    `payload`) already covers the name wherever it holds a field of its own,
+    and no test drove a name into a free-form string.
+
+    This is the reachable path. `base_url` is user-configurable to any https
+    address, so a self-hoster who names the neighbourhood after the host it
+    lives on -- entirely ordinary -- puts that name inside every
+    `transport error fetching {url}` message api.py raises. `last_error` is
+    `repr()` of that exception, and it is the field most likely to be pasted
+    into a bug report, since it is only populated once something is wrong.
+    """
+    name = "sunsethill-lab"
+    base = f"https://{name}.example.com"
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=UUID,
+        data={CONF_NEIGHBORHOOD_ID: UUID, "name": name},
+    )
+    entry.add_to_hass(hass)
+    client = NeighborhueClient(async_get_clientsession(hass), base, "neighborhue-ha/test")
+    coordinator = NeighborhueCoordinator(hass, entry, client, UUID, timedelta(hours=6))
+    entry.runtime_data = coordinator
+
+    aioclient_mock.get(f"{base}/v1/neighborhoods/{UUID}", exc=ClientError("boom"))
+    await coordinator.async_refresh()
+
+    # Sanity: the leak genuinely exists before scrubbing.
+    assert name in coordinator.last_error
+
+    result = await async_get_config_entry_diagnostics(hass, entry)
+
+    assert name not in str(result)
+    assert "**REDACTED**" in result["state"]["last_error"]
+    # The surrounding message must survive -- a wholesale swap to REDACTED
+    # would pass the assertion above while making the report useless.
+    assert "transport error fetching" in result["state"]["last_error"]
+
+
+@pytest.mark.parametrize(
+    ("name", "survives"),
+    [("api", "api.neighborhue.app"), ("error", "transport error fetching")],
+    ids=["hostname-collision", "word-collision"],
+)
+async def test_short_names_do_not_mangle_last_error(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, name: str, survives: str
+) -> None:
+    """A short name must not be substring-replaced out of the message.
+
+    Blind replacement destroys the triage value `_scrub` exists to preserve,
+    in exchange for hiding a string that identifies nobody. Verified
+    over-scrub without the length guard: a neighbourhood named "api" rewrites
+    `https://api.neighborhue.app/...` to
+    `https://**REDACTED**.neighborhue.app/...`, and one named "error" turns
+    "transport error fetching" into "transport **REDACTED** fetching".
+    """
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=UUID,
+        data={CONF_NEIGHBORHOOD_ID: UUID, "name": name},
+    )
+    entry.add_to_hass(hass)
+    client = NeighborhueClient(async_get_clientsession(hass), BASE, "neighborhue-ha/test")
+    coordinator = NeighborhueCoordinator(hass, entry, client, UUID, timedelta(hours=6))
+    entry.runtime_data = coordinator
+
+    aioclient_mock.get(URL, exc=ClientError("boom"))
+    await coordinator.async_refresh()
+
+    result = await async_get_config_entry_diagnostics(hass, entry)
+
+    assert survives in result["state"]["last_error"]
+    # The UUID is 36 chars, so it is still scrubbed regardless.
+    assert UUID not in str(result)

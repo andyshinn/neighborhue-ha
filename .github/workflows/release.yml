@@ -6,16 +6,26 @@ name: Release
 # one version to HACS's UI and a different one to hass. This job fails the
 # release the moment that happens, instead of a maintainer finding out from
 # a confused bug report.
+#
+# This job VERIFIES the two agree; it deliberately does not rewrite the
+# manifest to match the tag, which is why it needs no write access. A rewrite
+# would run after `release: published`, so its commit would land on the branch
+# and NOT in the tag HACS actually installs from — leaving the shipped artifact
+# exactly as wrong as before while making the branch disagree with the tag too.
+# Failing the release is the only response that protects the user, so the write
+# permission was pure standing privilege on a workflow that triggers on a
+# repository event.
 on:
   release:
     types: [published]
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   sync-version:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - name: Check manifest version matches the tag

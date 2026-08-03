@@ -12,6 +12,11 @@ from .const import CONF_NEIGHBORHOOD_ID
 
 TO_REDACT = {CONF_NEIGHBORHOOD_ID, "name", "id"}
 
+# Shortest secret `_scrub` will substring-replace. Short user-chosen names
+# collide with ordinary words and hostnames in the very messages the scrub is
+# meant to keep readable; see _scrub's docstring.
+MIN_SECRET_LEN = 8
+
 
 def _scrub(value: str | None, *secrets: str | None) -> str | None:
     """Redact any of `secrets` found as a SUBSTRING of `value`.
@@ -29,11 +34,21 @@ def _scrub(value: str | None, *secrets: str | None) -> str | None:
     Substring replacement, not a wholesale swap to REDACTED: the surrounding
     message ("transport error fetching ...") is itself useful for triage and
     carries no identifying information on its own.
+
+    Secrets shorter than MIN_SECRET_LEN are skipped. Blind substring
+    replacement of a short, user-chosen `name` mangles the message it is
+    supposed to be preserving: a neighbourhood named "api" rewrites
+    `https://api.neighborhue.app/...` to `https://**REDACTED**.neighborhue.app/...`,
+    and one named "error" turns "transport error fetching" into
+    "transport **REDACTED** fetching" -- destroying exactly the triage value
+    this function exists to keep, in exchange for hiding a three-letter string
+    that identifies nobody. The UUID (36 chars) is unaffected, and so is any
+    name long enough to actually be identifying.
     """
     if value is None:
         return None
     for secret in secrets:
-        if secret:
+        if secret and len(secret) >= MIN_SECRET_LEN:
             value = value.replace(secret, REDACTED)
     return value
 

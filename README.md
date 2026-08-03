@@ -257,9 +257,22 @@ Home Assistant.
 
 ## Contributing / development
 
+**Python 3.14 or newer is required.** `pytest-homeassistant-custom-component`
+declares `requires-python >= 3.14`; on 3.12 or 3.13 the install below does not
+say so, it fails with an opaque pip resolver error about being unable to find a
+compatible version. Check with `python --version` before opening an issue about
+the install.
+
 ```console
-$ python -m venv .venv && .venv/bin/pip install -r requirements_test.txt
+$ python3.14 -m venv .venv && .venv/bin/pip install -r requirements_test.txt
 $ .venv/bin/python -m pytest tests/ -v
+```
+
+Linting uses [ruff](https://docs.astral.sh/ruff/), pinned in CI and configured
+in `pyproject.toml`:
+
+```console
+$ uvx ruff check .
 ```
 
 The client never talks to the live Neighborhue API in tests — sockets are

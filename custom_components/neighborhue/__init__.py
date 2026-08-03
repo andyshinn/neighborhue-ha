@@ -28,10 +28,23 @@ type NeighborhueConfigEntry = ConfigEntry[NeighborhueCoordinator]
 PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR]
 
 
+async def async_user_agent(hass: HomeAssistant) -> str:
+    """The one User-Agent every outbound request must carry (spec §5).
+
+    Shared with config_flow.py rather than duplicated there. The config flow's
+    validation fetch is the FIRST request an upstream operator ever sees from
+    an install, so it is the worst possible place to send a version-less
+    identifier: a spike of traffic from a build with a known bug would be
+    indistinguishable from any other, and there would be nothing to correlate
+    against a release.
+    """
+    integration = await async_get_integration(hass, DOMAIN)
+    return f"neighborhue-ha/{integration.version} (HomeAssistant/{HA_VERSION})"
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: NeighborhueConfigEntry) -> bool:
     """Set up one neighbourhood."""
-    integration = await async_get_integration(hass, DOMAIN)
-    user_agent = f"neighborhue-ha/{integration.version} (HomeAssistant/{HA_VERSION})"
+    user_agent = await async_user_agent(hass)
 
     coordinator = NeighborhueCoordinator(
         hass,
@@ -60,8 +73,12 @@ async def async_unload_entry(
 ) -> bool:
     """Unload one neighbourhood.
 
-    Store writes are immediate and change-gated, so there is nothing to flush
-    here. DataUpdateCoordinator registers async_shutdown via
+    Store writes are immediate — every http_ok awaits async_save directly,
+    with no async_delay_save and no change gate — so there is nothing pending
+    to flush here and no async_shutdown override is needed. (The change gate
+    was deliberately dropped during design: it made `fetched_at` mean "last
+    colour change" rather than "last contact". See _persist's docstring.)
+    DataUpdateCoordinator registers async_shutdown via
     config_entry.async_on_unload (we passed config_entry=entry), which only
     cancels the scheduled refresh.
     """
@@ -74,10 +91,10 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     Without this, every removed entry leaves an orphan .storage file, and
     re-adding the same neighbourhood restores a pre-deletion colour.
 
-    The coordinator (and its own async_remove_store()) is already gone by the
-    time this runs: runtime_data is cleared on unload, which always precedes
-    removal. Store is rebuilt directly, but the key comes from
-    coordinator.storage_key() rather than being re-derived inline, so this and
-    the coordinator's own Store construction cannot drift apart.
+    The coordinator is already gone by the time this runs: runtime_data is
+    cleared on unload, which always precedes removal. Store is rebuilt
+    directly, but the key comes from coordinator.storage_key() rather than
+    being re-derived inline, so this and the coordinator's own Store
+    construction cannot drift apart.
     """
     await Store(hass, STORAGE_VERSION, storage_key(entry.entry_id)).async_remove()

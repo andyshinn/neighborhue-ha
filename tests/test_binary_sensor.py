@@ -4,16 +4,15 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
+
 from custom_components.neighborhue.binary_sensor import NeighborhueStaleSensor
 from custom_components.neighborhue.const import DOMAIN, NOT_FOUND_MIN_SPAN, STALE_GRACE
 from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_platform as ep
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import entity_platform as ep, entity_registry as er
 from homeassistant.util import dt as dt_util
-
-from pytest_homeassistant_custom_component.common import async_fire_time_changed
-from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from tests.conftest import setup_integration
 from tests.test_api import URL, make_payload
