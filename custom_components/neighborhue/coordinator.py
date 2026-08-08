@@ -660,8 +660,33 @@ class NeighborhueCoordinator(DataUpdateCoordinator[Neighborhood]):
         # _schedule_backoff always assigns, and already floors at
         # MIN_UPDATE_INTERVAL, so this max() cannot drop below that floor.
         assert self.update_interval is not None
+        # Clamp the raw seconds to the safety interval BEFORE constructing a
+        # timedelta. _parse_retry_after only rejects inf/nan/non-positive, so
+        # any other finite value reaches here -- including something like
+        # 1e15, which timedelta itself cannot represent (~8.64e13 s is its
+        # underlying C-int limit) and raises OverflowError constructing
+        # timedelta(seconds=1e15), from inside this method, on the retain
+        # path -- the one path this architecture exists to protect. A merely
+        # large but representable value (e.g. "300000", a plausible
+        # seconds/milliseconds mixup) is just as untrustworthy: honoured
+        # unclamped it would park update_interval days past the §7.2 safety
+        # interval, the terminal cadence this integration ever settles on
+        # during continuous failure. self._safety_interval is the right
+        # bound for both: it is already the ceiling every other scheduling
+        # path here converges to (_schedule_from, _schedule_backoff's
+        # two-hour give-up), so a header can now only ever move
+        # update_interval somewhere between its current value and that same
+        # ceiling -- never past it, and never anywhere timedelta can't
+        # represent. Clamped here rather than in api.py's
+        # _parse_retry_after because that function has no visibility into
+        # the per-entry safety_interval; hardcoding an unrelated cap there
+        # would be redundant at best and wrong the day the two values
+        # diverge.
+        bounded_retry_after = min(
+            err.retry_after, self._safety_interval.total_seconds()
+        )
         self.update_interval = max(
-            self.update_interval, timedelta(seconds=err.retry_after)
+            self.update_interval, timedelta(seconds=bounded_retry_after)
         )
 
     def _schedule_backoff(self) -> None:

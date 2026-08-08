@@ -712,6 +712,63 @@ async def test_retry_after_does_not_override_the_two_hour_give_up(
     assert coordinator.update_interval == SAFETY
 
 
+async def test_retry_after_massive_value_does_not_crash_the_retain_path(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """`Retry-After: 1e15` must not reach an unclamped `timedelta(seconds=...)`.
+
+    1e15 parses as finite and positive, so `_parse_retry_after` lets it
+    through -- it is not `inf` or `nan`. But `timedelta` cannot represent it
+    either: ~8.64e13 s is its underlying C-int limit, so constructing
+    `timedelta(seconds=1e15)` itself raises OverflowError, from inside
+    `_handle_failure`, on the retain path. HA's DataUpdateCoordinator
+    swallows that with a bare `except Exception`, so it never reaches this
+    test as a raised exception; instead it corrupts the coordinator's state
+    silently: `last_update_success` goes False, and `serving_retained` is
+    left at whatever it was before the crash cut `_handle_failure` off one
+    line before it would have set `serving_retained = True`. The colour is
+    still sitting in `self._retained`, held in memory, but no longer
+    reachable through `serving_retained` -- retained but not served, for as
+    long as the server keeps sending the header.
+    """
+    aioclient_mock.get(URL, json=make_payload(20 * 3600))
+    coordinator = build(hass)
+    await coordinator.async_refresh()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=429, text="", headers={"Retry-After": "1e15"})
+    await coordinator.async_refresh()
+
+    assert coordinator.last_update_success is True
+    assert coordinator.serving_retained is True
+    assert coordinator.update_interval == SAFETY
+
+
+async def test_retry_after_millisecond_mixup_is_clamped_to_the_safety_interval(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A finite but oversized `Retry-After` must not outrun the safety interval.
+
+    `Retry-After: 300000` is representable -- no OverflowError -- and a
+    plausible real-world value: a backend emitting milliseconds where the
+    spec calls for seconds (300000 ms == 300 s). Honoured unclamped it parks
+    `update_interval` at 3.5 days, far past the 6 h safety interval that
+    spec §7.2 establishes as the terminal cadence for continuous failure. An
+    untrusted header must never be able to push the poll interval further
+    out than that ceiling.
+    """
+    aioclient_mock.get(URL, json=make_payload(20 * 3600))
+    coordinator = build(hass)
+    await coordinator.async_refresh()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL, status=429, text="", headers={"Retry-After": "300000"})
+    await coordinator.async_refresh()
+
+    assert coordinator.serving_retained is True
+    assert coordinator.update_interval == SAFETY
+
+
 async def test_unusable_retry_after_falls_through_to_the_ladder(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:

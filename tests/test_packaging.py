@@ -5,9 +5,17 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import subprocess
+import sys
 
 REPO = Path(__file__).parent.parent
 INTEGRATION = REPO / "custom_components" / "neighborhue"
+
+# .venv has no direct PyYAML dependency -- it is only ever pulled in
+# transitively (by homeassistant/annotatedyaml), so it is not something this
+# suite can rely on being there. A regex over the two `--deselect` lines is
+# all this needs and adds nothing to requirements_test.txt.
+DESELECT_RE = re.compile(r"--deselect\s+(\S+)")
 
 
 def _load(path: Path) -> dict:
@@ -91,6 +99,63 @@ def test_ruff_actually_runs_in_ci() -> None:
     workflow = (REPO / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
     assert "ruff check ." in workflow
     assert re.search(r"pip install ruff==\d+\.\d+\.\d+", workflow)
+
+
+def test_ha_floor_deselects_are_pinned_and_swallow_nothing_else() -> None:
+    """`--deselect` is a PREFIX match, not an exact one.
+
+    `_pytest/main.py` implements deselection as
+    `nodeid.startswith(deselected_id)`, so a future test whose node id
+    EXTENDS one of the two ids the ha-floor job deselects is silently
+    dropped from that job too -- no warning, no red build. For example,
+    adding `test_diagnostics_redacts_identifying_fields_and_also_the_etag`
+    next to the already-deselected
+    `test_diagnostics.py::test_diagnostics_redacts_identifying_fields`
+    would remove it from the floor job's coverage without anyone noticing.
+
+    This pins the deselect list to exactly the two ids the review vetted
+    (so a third deselect added later must come back here too) and proves,
+    against the real, currently-collected suite, that neither id is a
+    string-prefix of any OTHER node id -- i.e. that nothing is being
+    silently swallowed alongside the two intended exclusions.
+    """
+    workflow = (REPO / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+    deselected = DESELECT_RE.findall(workflow)
+
+    assert len(deselected) == 2, (
+        f"expected exactly 2 --deselect flags on the ha-floor job, found "
+        f"{len(deselected)}: {deselected!r}. Update this test (and re-check "
+        "for prefix collisions) if a deselect was deliberately added or "
+        "removed."
+    )
+
+    collected = subprocess.run(
+        [sys.executable, "-m", "pytest", "tests/", "--collect-only", "-q"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    node_ids = [line for line in collected.stdout.splitlines() if "::" in line]
+    assert node_ids, "collect-only produced no node ids; parsing broke"
+
+    for deselect_id in deselected:
+        # The deselected test itself is expected to match its own id; only
+        # OTHER node ids sharing the prefix indicate silent swallowing.
+        swallowed = [
+            node_id
+            for node_id in node_ids
+            if node_id != deselect_id and node_id.startswith(deselect_id)
+        ]
+        assert not swallowed, (
+            f"{deselect_id!r} is a string-prefix of {swallowed!r} too -- "
+            "pytest --deselect would silently drop them from the ha-floor "
+            "job as well"
+        )
+        assert deselect_id in node_ids, (
+            f"{deselect_id!r} does not match any collected test; the "
+            "deselect in test.yml is stale and should be removed or fixed"
+        )
 
 
 def test_release_workflow_requests_no_write_access() -> None:
